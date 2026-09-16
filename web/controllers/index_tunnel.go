@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/beego/beego"
@@ -28,14 +29,58 @@ func (s *IndexController) Add() {
 		return
 	}
 
-	id := int(file.GetDb().JsonDb.GetTaskId())
 	clientId := s.GetIntNoErr("client_id")
 	isAdmin := s.GetSession("isAdmin").(bool)
 	allowLocal := beego.AppConfig.DefaultBool("allow_user_local", beego.AppConfig.DefaultBool("allow_local_proxy", false)) || isAdmin
+	mode := s.getEscapeString("type")
+	portSpec := strings.TrimSpace(s.getEscapeString("port"))
 
 	targetStr := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("target"), "\r\n", "\n")))
 	if !isAdmin && strings.Contains(targetStr, "bridge://") {
 		targetStr = ""
+	}
+
+	hasRangeSyntax := strings.Contains(portSpec, ",") || strings.Index(portSpec, "-") > 0
+	isRangeMapping := (mode == "tcp" || mode == "udp") && hasRangeSyntax
+	var mappings []common.TunnelPortMapping
+	if isRangeMapping {
+		var err error
+		mappings, err = common.ParseTunnelPortMappings(portSpec, targetStr)
+		if err != nil {
+			s.AjaxErr(err.Error())
+			return
+		}
+	} else {
+		port := 0
+		if portSpec != "" {
+			var parseErr error
+			port, parseErr = strconv.Atoi(portSpec)
+			if parseErr != nil {
+				s.AjaxErr("服务端口必须是整数；只有新增 TCP/UDP 隧道支持端口范围")
+				return
+			}
+		}
+		if port <= 0 {
+			port = tool.GenerateServerPort(mode)
+		}
+		mappings = []common.TunnelPortMapping{{ServerPort: port, Target: targetStr}}
+	}
+
+	for _, mapping := range mappings {
+		if !tool.TestServerPort(mapping.ServerPort, mode) {
+			s.AjaxErr(fmt.Sprintf("服务端口 %d 无法打开，可能已被占用或不在允许范围内", mapping.ServerPort))
+			return
+		}
+	}
+
+	client, err := file.GetDb().GetClient(clientId)
+	if err != nil {
+		s.AjaxErr(err.Error())
+		return
+	}
+	if client.MaxTunnelNum != 0 && client.GetTunnelNum()+1 > client.MaxTunnelNum {
+		s.AjaxErr("The number of tunnels exceeds the limit")
+		return
 	}
 
 	destMode := s.GetIntNoErr("dest_acl_mode")
@@ -44,52 +89,55 @@ func (s *IndexController) Add() {
 	}
 	destRules := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("dest_acl_rules"), "\r\n", "\n")))
 
+	serverIP := s.getEscapeString("server_ip")
+	targetType := s.getEscapeString("target_type")
+	proxyProtocol := s.GetIntNoErr("proxy_protocol")
+	localProxy := (clientId > 0 && s.GetBoolNoErr("local_proxy") && allowLocal) || clientId <= 0
+	auth := s.getEscapeString("auth")
+	baseRemark := s.getEscapeString("remark")
+	password := s.getEscapeString("password")
+	localPath := s.getEscapeString("local_path")
+	stripPre := s.getEscapeString("strip_pre")
+	httpProxy := s.GetBoolNoErr("enable_http")
+	socks5Proxy := s.GetBoolNoErr("enable_socks5")
+	flowLimit := int64(s.GetIntNoErr("flow_limit"))
+	timeLimit := common.GetTimeNoErrByStr(s.getEscapeString("time_limit"))
+	rateLimit := s.GetIntNoErr("rate_limit")
+
+	id := int(file.GetDb().JsonDb.GetTaskId())
 	t := &file.Tunnel{
-		Port:       s.GetIntNoErr("port"),
-		ServerIp:   s.getEscapeString("server_ip"),
-		Mode:       s.getEscapeString("type"),
-		TargetType: s.getEscapeString("target_type"),
+		Port:       mappings[0].ServerPort,
+		ServerIp:   serverIP,
+		Mode:       mode,
+		TargetType: targetType,
 		Target: &file.Target{
 			TargetStr:     targetStr,
-			ProxyProtocol: s.GetIntNoErr("proxy_protocol"),
-			LocalProxy:    (clientId > 0 && s.GetBoolNoErr("local_proxy") && allowLocal) || clientId <= 0,
+			ProxyProtocol: proxyProtocol,
+			LocalProxy:    localProxy,
 		},
 		UserAuth: &file.MultiAccount{
-			Content:    s.getEscapeString("auth"),
-			AccountMap: common.DealMultiUser(s.getEscapeString("auth")),
+			Content:    auth,
+			AccountMap: common.DealMultiUser(auth),
 		},
 		Id:           id,
 		Status:       true,
-		Remark:       s.getEscapeString("remark"),
-		Password:     s.getEscapeString("password"),
-		LocalPath:    s.getEscapeString("local_path"),
-		StripPre:     s.getEscapeString("strip_pre"),
-		HttpProxy:    s.GetBoolNoErr("enable_http"),
-		Socks5Proxy:  s.GetBoolNoErr("enable_socks5"),
+		Remark:       baseRemark,
+		Password:     password,
+		LocalPath:    localPath,
+		StripPre:     stripPre,
+		HttpProxy:    httpProxy,
+		Socks5Proxy:  socks5Proxy,
 		DestAclMode:  destMode,
 		DestAclRules: destRules,
 		Flow: &file.Flow{
-			FlowLimit: int64(s.GetIntNoErr("flow_limit")),
-			TimeLimit: common.GetTimeNoErrByStr(s.getEscapeString("time_limit")),
+			FlowLimit: flowLimit,
+			TimeLimit: timeLimit,
 		},
-		RateLimit: s.GetIntNoErr("rate_limit"),
+		RateLimit: rateLimit,
+		Client:    client,
 	}
-
-	if t.Port <= 0 {
-		t.Port = tool.GenerateServerPort(t.Mode)
-	}
-	if !tool.TestServerPort(t.Port, t.Mode) {
-		s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
-		return
-	}
-
-	var err error
-	if t.Client, err = file.GetDb().GetClient(clientId); err != nil {
-		s.AjaxErr(err.Error())
-	}
-	if t.Client.MaxTunnelNum != 0 && t.Client.GetTunnelNum() >= t.Client.MaxTunnelNum {
-		s.AjaxErr("The number of tunnels exceeds the limit")
-		return
+	if isRangeMapping {
+		t.Ports = portSpec
 	}
 
 	if err := file.GetDb().NewTask(t); err != nil {
@@ -97,6 +145,7 @@ func (s *IndexController) Add() {
 		return
 	}
 	if err := server.AddTask(t); err != nil {
+		_ = file.GetDb().DelTask(t.Id)
 		s.AjaxErr(err.Error())
 		return
 	}
@@ -136,29 +185,23 @@ func (s *IndexController) Edit() {
 		return
 	}
 
-	t, err := file.GetDb().GetTask(id)
+	current, err := file.GetDb().GetTask(id)
 	if err != nil {
 		s.error()
 		return
 	}
+	t := current.Clone()
 
 	clientId := s.GetIntNoErr("client_id")
 	if client, err := file.GetDb().GetClient(clientId); err != nil {
 		s.AjaxErr("modified error,the client is not exist")
 		return
 	} else {
-		t.Client = client
-	}
-
-	if s.GetIntNoErr("port") != t.Port {
-		t.Port = s.GetIntNoErr("port")
-		if t.Port <= 0 {
-			t.Port = tool.GenerateServerPort(t.Mode)
-		}
-		if !tool.TestServerPort(s.GetIntNoErr("port"), t.Mode) {
-			s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
+		if client.Id != current.Client.Id && client.MaxTunnelNum != 0 && client.GetTunnelNum()+1 > client.MaxTunnelNum {
+			s.AjaxErr("The number of tunnels exceeds the limit")
 			return
 		}
+		t.Client = client
 	}
 
 	isAdmin := s.GetSession("isAdmin").(bool)
@@ -173,6 +216,55 @@ func (s *IndexController) Edit() {
 		}
 	}
 
+	requestedMode := s.getEscapeString("type")
+	portSpec := strings.TrimSpace(s.getEscapeString("port"))
+	hasRangeSyntax := strings.Contains(portSpec, ",") || strings.Index(portSpec, "-") > 0
+	isRangeMapping := (requestedMode == "tcp" || requestedMode == "udp") && hasRangeSyntax
+	oldPorts := make(map[int]struct{})
+	if requestedMode == current.Mode {
+		if ports, parseErr := serverPortsForEdit(current); parseErr == nil {
+			for _, port := range ports {
+				oldPorts[port] = struct{}{}
+			}
+		}
+	}
+	if isRangeMapping {
+		mappings, parseErr := common.ParseTunnelPortMappings(portSpec, targetStr)
+		if parseErr != nil {
+			s.AjaxErr(parseErr.Error())
+			return
+		}
+		for _, mapping := range mappings {
+			if _, unchanged := oldPorts[mapping.ServerPort]; !unchanged && !tool.TestServerPort(mapping.ServerPort, requestedMode) {
+				s.AjaxErr(fmt.Sprintf("服务端口 %d 无法打开，可能已被占用或不在允许范围内", mapping.ServerPort))
+				return
+			}
+		}
+		t.Port = mappings[0].ServerPort
+		t.Ports = portSpec
+	} else if requestedMode != "secret" && requestedMode != "p2p" {
+		editedPort := 0
+		if portSpec != "" {
+			var parseErr error
+			editedPort, parseErr = strconv.Atoi(portSpec)
+			if parseErr != nil {
+				s.AjaxErr("服务端口必须是整数；只有 TCP/UDP 隧道支持端口范围")
+				return
+			}
+		}
+		if editedPort <= 0 {
+			editedPort = tool.GenerateServerPort(requestedMode)
+		}
+		if _, unchanged := oldPorts[editedPort]; !unchanged && !tool.TestServerPort(editedPort, requestedMode) {
+			s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
+			return
+		}
+		t.Port = editedPort
+		t.Ports = ""
+	} else {
+		t.Ports = ""
+	}
+
 	destMode := s.GetIntNoErr("dest_acl_mode")
 	if destMode != file.AclOff && destMode != file.AclWhitelist && destMode != file.AclBlacklist {
 		destMode = file.AclOff
@@ -180,7 +272,7 @@ func (s *IndexController) Edit() {
 	destRules := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("dest_acl_rules"), "\r\n", "\n")))
 
 	t.ServerIp = s.getEscapeString("server_ip")
-	t.Mode = s.getEscapeString("type")
+	t.Mode = requestedMode
 	t.TargetType = s.getEscapeString("target_type")
 	t.Target = &file.Target{TargetStr: targetStr}
 	t.UserAuth = &file.MultiAccount{Content: s.getEscapeString("auth"), AccountMap: common.DealMultiUser(s.getEscapeString("auth"))}
@@ -202,11 +294,27 @@ func (s *IndexController) Edit() {
 	}
 	t.Target.ProxyProtocol = s.GetIntNoErr("proxy_protocol")
 	t.Target.LocalProxy = (clientId > 0 && s.GetBoolNoErr("local_proxy") && allowLocal) || clientId <= 0
-	_ = file.GetDb().UpdateTask(t)
-	_ = server.StopServer(t.Id)
-	_ = server.StartTask(t.Id)
+	if err := server.ReplaceTask(id, t); err != nil {
+		s.AjaxErr(err.Error())
+		return
+	}
 
 	s.AjaxOk("modified success")
+}
+
+func serverPortsForEdit(t *file.Tunnel) ([]int, error) {
+	if t.Ports == "" || t.Target == nil {
+		return []int{t.Port}, nil
+	}
+	mappings, err := common.ParseTunnelPortMappings(t.Ports, t.Target.TargetStr)
+	if err != nil {
+		return nil, err
+	}
+	ports := make([]int, len(mappings))
+	for i, mapping := range mappings {
+		ports[i] = mapping.ServerPort
+	}
+	return ports, nil
 }
 
 func (s *IndexController) Stop() {

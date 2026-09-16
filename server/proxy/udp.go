@@ -32,6 +32,8 @@ type UdpModeServer struct {
 	listener    *net.UDPConn
 	entries     sync.Map      // key: clientAddr.String(), value: *entry
 	readTimeout time.Duration // idle timeout for back-channel reads
+	lifecycleMu sync.Mutex
+	closed      bool
 }
 
 func NewUdpModeServer(bridge NetBridge, task *file.Tunnel, allowLocalProxy bool) *UdpModeServer {
@@ -42,19 +44,41 @@ func NewUdpModeServer(bridge NetBridge, task *file.Tunnel, allowLocalProxy bool)
 }
 
 func (s *UdpModeServer) Start() error {
+	if err := s.Prepare(); err != nil {
+		return err
+	}
+	return s.Serve()
+}
+
+func (s *UdpModeServer) Prepare() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	if s.listener != nil {
+		return nil
+	}
 	if s.Task.ServerIp == "" {
 		s.Task.ServerIp = "0.0.0.0"
 	}
 
 	var err error
 	s.listener, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(s.Task.ServerIp), Port: s.Task.Port})
-	if err != nil {
-		return err
-	}
+	return err
+}
 
+func (s *UdpModeServer) Serve() error {
+	s.lifecycleMu.Lock()
+	listener := s.listener
+	closed := s.closed
+	s.lifecycleMu.Unlock()
+	if closed || listener == nil {
+		return net.ErrClosed
+	}
 	for {
 		buf := common.BufPoolUdp.Get()
-		n, addr, err := s.listener.ReadFromUDP(buf)
+		n, addr, err := listener.ReadFromUDP(buf)
 		if err != nil {
 			common.BufPoolUdp.Put(buf)
 			if strings.Contains(err.Error(), "use of closed network connection") {
@@ -204,8 +228,12 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 }
 
 func (s *UdpModeServer) Close() error {
-	if s.listener != nil {
-		_ = s.listener.Close()
+	s.lifecycleMu.Lock()
+	s.closed = true
+	listener := s.listener
+	s.lifecycleMu.Unlock()
+	if listener != nil {
+		_ = listener.Close()
 	}
 	s.entries.Range(func(key, value interface{}) bool {
 		ent := value.(*entry)

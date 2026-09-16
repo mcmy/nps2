@@ -58,6 +58,23 @@ func buildAllowPortSet() {
 }
 
 func TestServerPort(p int, m string) (b bool) {
+	if !IsServerPortAllowed(p, m) {
+		return false
+	}
+	if m == "p2p" || m == "secret" {
+		return true
+	}
+	if m == "udp" {
+		b = common.TestUdpPort(p)
+	} else {
+		b = common.TestTcpPort(p)
+	}
+	return
+}
+
+// IsServerPortAllowed validates policy and bounds without temporarily binding
+// the port. The real listener is created synchronously by the proxy service.
+func IsServerPortAllowed(p int, m string) bool {
 	if m == "p2p" || m == "secret" {
 		return true
 	}
@@ -69,12 +86,7 @@ func TestServerPort(p int, m string) (b bool) {
 			return false
 		}
 	}
-	if m == "udp" {
-		b = common.TestUdpPort(p)
-	} else {
-		b = common.TestTcpPort(p)
-	}
-	return
+	return true
 }
 
 func GenerateServerPort(m string) int {

@@ -189,3 +189,29 @@ func TestNewTunnelByHostInheritsRateLimit(t *testing.T) {
 		t.Fatalf("unexpected inherited limiter values: in=%d out=%d", task.RateIn.Limit(), task.RateOut.Limit())
 	}
 }
+
+func TestTunnelCloneCopiesEditableState(t *testing.T) {
+	original := &Tunnel{
+		Id:       7,
+		Ports:    "7000-7001",
+		Flow:     &Flow{InletFlow: 10, ExportFlow: 20},
+		Target:   &Target{TargetStr: "8000-8001", TargetArr: []string{"8000", "8001"}},
+		UserAuth: &MultiAccount{Content: "alice=secret", AccountMap: map[string]string{"alice": "secret"}},
+		Health:   Health{HealthMap: map[string]int{"8000": 1}, HealthRemoveArr: []string{"8001"}},
+	}
+
+	clone := original.Clone()
+	clone.Ports = "9000-9001"
+	clone.Flow.InletFlow = 99
+	clone.Target.TargetArr[0] = "9000"
+	clone.UserAuth.AccountMap["alice"] = "changed"
+	clone.HealthMap["8000"] = 2
+	clone.HealthRemoveArr[0] = "changed"
+
+	if original.Ports != "7000-7001" || original.Flow.InletFlow != 10 || original.Target.TargetArr[0] != "8000" {
+		t.Fatal("Clone() mutated original tunnel state")
+	}
+	if original.UserAuth.AccountMap["alice"] != "secret" || original.HealthMap["8000"] != 1 || original.HealthRemoveArr[0] != "8001" {
+		t.Fatal("Clone() did not copy nested mutable state")
+	}
+}

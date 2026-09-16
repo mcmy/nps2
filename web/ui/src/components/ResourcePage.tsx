@@ -502,7 +502,10 @@ function adaptLegacyItem(resource: string, item: AnyRecord) {
     result.service_total_bytes = result.total_bytes;
   }
   if (resource === 'clients') result.total_bytes = Number(result.inlet_flow || 0) + Number(result.export_flow || 0);
-  if (resource === 'tunnels') result.run_status = result.run_status ?? result.status;
+  if (resource === 'tunnels') {
+    result.run_status = result.run_status ?? result.status;
+    if (result.ports) result.port = result.ports;
+  }
   return result;
 }
 

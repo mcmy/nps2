@@ -25,6 +25,8 @@ type TunnelModeServer struct {
 	address           string
 	listener          net.Listener
 	activeConnections sync.Map
+	lifecycleMu       sync.Mutex
+	closed            bool
 }
 
 // NewTunnelModeServer tcp|host|mixproxy
@@ -37,14 +39,47 @@ func NewTunnelModeServer(process process, bridge NetBridge, task *file.Tunnel, a
 }
 
 func (s *TunnelModeServer) Start() error {
+	if err := s.Prepare(); err != nil {
+		return err
+	}
+	return s.Serve()
+}
+
+func (s *TunnelModeServer) Prepare() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	if s.listener != nil {
+		return nil
+	}
 	if s.Task.ServerIp == "" {
 		s.Task.ServerIp = "0.0.0.0"
 	}
 	s.address = common.BuildAddress(s.Task.ServerIp, strconv.Itoa(s.Task.Port))
-	return conn.NewTcpListenerAndProcess(s.address, s.handleConn, &s.listener)
+	var err error
+	s.listener, err = net.Listen("tcp", s.address)
+	return err
+}
+
+func (s *TunnelModeServer) Serve() error {
+	s.lifecycleMu.Lock()
+	listener := s.listener
+	closed := s.closed
+	s.lifecycleMu.Unlock()
+	if closed || listener == nil {
+		return net.ErrClosed
+	}
+	conn.Accept(listener, s.handleConn)
+	return nil
 }
 
 func (s *TunnelModeServer) Close() error {
+	s.lifecycleMu.Lock()
+	s.closed = true
+	listener := s.listener
+	s.lifecycleMu.Unlock()
 	s.activeConnections.Range(func(key, value interface{}) bool {
 		if c, ok := key.(net.Conn); ok {
 			_ = c.Close()
@@ -52,11 +87,10 @@ func (s *TunnelModeServer) Close() error {
 		}
 		return true
 	})
-	s.activeConnections = sync.Map{}
-	if s.listener == nil {
+	if listener == nil {
 		return nil
 	}
-	return s.listener.Close()
+	return listener.Close()
 }
 
 func (s *TunnelModeServer) ServeVirtual(c net.Conn) {

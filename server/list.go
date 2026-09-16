@@ -210,6 +210,7 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 		if search != "" &&
 			v.Id != searchInt &&
 			v.Port != searchInt &&
+			!common.ContainsFold(v.Ports, search) &&
 			!common.ContainsFold(v.Password, search) &&
 			!common.ContainsFold(v.Remark, search) &&
 			!common.ContainsFold(v.Target.TargetStr, search) {

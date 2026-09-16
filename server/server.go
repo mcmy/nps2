@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -24,10 +25,11 @@ import (
 )
 
 var (
-	Bridge         *bridge.Bridge
-	RunList        sync.Map //map[int]interface{}
-	once           sync.Once
-	HttpProxyCache = index.NewAnyIntIndex()
+	Bridge          *bridge.Bridge
+	RunList         sync.Map //map[int]interface{}
+	once            sync.Once
+	HttpProxyCache  = index.NewAnyIntIndex()
+	taskLifecycleMu sync.Mutex
 )
 
 const pingTimeout = 15 * time.Second
@@ -202,6 +204,18 @@ func PingClient(id int, addr string) int {
 func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 	var service proxy.Service
 	allowLocalProxy := beego.AppConfig.DefaultBool("allow_local_proxy", false)
+	if c.Ports != "" && (c.Mode == "tcp" || c.Mode == "udp") {
+		if c.Target == nil {
+			logs.Error("taskId %d invalid port range: target is empty", c.Id)
+			return nil
+		}
+		mappings, err := common.ParseTunnelPortMappings(c.Ports, c.Target.TargetStr)
+		if err != nil {
+			logs.Error("taskId %d invalid port range: %v", c.Id, err)
+			return nil
+		}
+		return proxy.NewPortRangeService(Bridge, c, mappings, allowLocalProxy)
+	}
 	switch c.Mode {
 	case "tcp", "file":
 		service = proxy.NewTunnelModeServer(proxy.ProcessTunnel, Bridge, c, allowLocalProxy)
@@ -237,6 +251,12 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 
 // StopServer stop server
 func StopServer(id int) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
+	return stopServerLocked(id)
+}
+
+func stopServerLocked(id int) error {
 	if t, err := file.GetDb().GetTask(id); err != nil {
 		return err
 	} else {
@@ -263,30 +283,58 @@ func StopServer(id int) error {
 
 // AddTask add task
 func AddTask(t *file.Tunnel) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
+	return addTaskLocked(t)
+}
+
+func addTaskLocked(t *file.Tunnel) error {
 	if t.Mode == "secret" || t.Mode == "p2p" {
 		logs.Info("secret task %s start ", t.Remark)
 		//RunList[t.Id] = nil
 		RunList.Store(t.Id, nil)
 		return nil
 	}
-	if b := tool.TestServerPort(t.Port, t.Mode); !b && t.Mode != "httpHostServer" {
-		logs.Error("taskId %d start error port %d open failed", t.Id, t.Port)
-		return errors.New("the port open error")
+	ports, err := tunnelServerPorts(t)
+	if err != nil {
+		return err
 	}
-	if minute, err := beego.AppConfig.Int("flow_store_interval"); err == nil && minute > 0 {
-		go flowSession(time.Minute * time.Duration(minute))
+	for _, port := range ports {
+		if !tool.IsServerPortAllowed(port, t.Mode) && t.Mode != "httpHostServer" {
+			logs.Error("taskId %d start error port %d open failed", t.Id, port)
+			return fmt.Errorf("port %d is outside the allowed range", port)
+		}
 	}
 	if svr := NewMode(Bridge, t); svr != nil {
-		logs.Info("tunnel task %s start mode：%s port %d", t.Remark, t.Mode, t.Port)
+		if prepared, ok := svr.(proxy.PreparedService); ok {
+			if err := prepared.Prepare(); err != nil {
+				_ = prepared.Close()
+				return fmt.Errorf("listen on ports %s: %w", tunnelPortLabel(t), err)
+			}
+		} else {
+			for _, port := range ports {
+				if !tool.TestServerPort(port, t.Mode) && t.Mode != "httpHostServer" {
+					return fmt.Errorf("port %d open error", port)
+				}
+			}
+		}
+		if minute, err := beego.AppConfig.Int("flow_store_interval"); err == nil && minute > 0 {
+			go flowSession(time.Minute * time.Duration(minute))
+		}
+		logs.Info("tunnel task %s start mode：%s ports %s", t.Remark, t.Mode, tunnelPortLabel(t))
 		//RunList[t.Id] = svr
 		RunList.Store(t.Id, svr)
 		go func() {
-			if err := svr.Start(); err != nil {
-				logs.Error("clientId %d taskId %d start error %v", t.Client.Id, t.Id, err)
-				//delete(RunList, t.Id)
-				RunList.Delete(t.Id)
-				return
+			var err error
+			if prepared, ok := svr.(proxy.PreparedService); ok {
+				err = prepared.Serve()
+			} else {
+				err = svr.Start()
 			}
+			if err != nil && !errors.Is(err, net.ErrClosed) {
+				logs.Error("clientId %d taskId %d start error %v", t.Client.Id, t.Id, err)
+			}
+			RunList.CompareAndDelete(t.Id, svr)
 		}()
 	} else {
 		return errors.New("the mode is not correct")
@@ -296,13 +344,12 @@ func AddTask(t *file.Tunnel) error {
 
 // StartTask start task
 func StartTask(id int) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
 	if t, err := file.GetDb().GetTask(id); err != nil {
 		return err
 	} else {
-		if !tool.TestServerPort(t.Port, t.Mode) {
-			return errors.New("the port open error")
-		}
-		err = AddTask(t)
+		err = addTaskLocked(t)
 		if err != nil {
 			return err
 		}
@@ -312,11 +359,90 @@ func StartTask(id int) error {
 	return nil
 }
 
+// ReplaceTask swaps a persisted task and its runtime as one lifecycle
+// operation. If the new listener cannot start, the previous configuration is
+// restored and restarted when it was enabled.
+func ReplaceTask(id int, next *file.Tunnel) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
+
+	persisted, err := file.GetDb().GetTask(id)
+	if err != nil {
+		return err
+	}
+	// Capture the rollback value under the lifecycle lock so counters and other
+	// mutable state are as recent as possible when the old listener is stopped.
+	previous := persisted.Clone()
+	shouldRun := previous.Status
+
+	if current, ok := RunList.Load(previous.Id); ok {
+		if service, ok := current.(proxy.Service); ok {
+			if err := service.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("stop previous task: %w", err)
+			}
+		}
+		RunList.CompareAndDelete(previous.Id, current)
+	}
+
+	next.Status = false
+	if err := file.GetDb().UpdateTask(next); err != nil {
+		return err
+	}
+	if !shouldRun {
+		return nil
+	}
+	if err := addTaskLocked(next); err == nil {
+		next.Status = true
+		return file.GetDb().UpdateTask(next)
+	} else {
+		startErr := err
+		previous.Status = false
+		if rollbackErr := file.GetDb().UpdateTask(previous); rollbackErr != nil {
+			return fmt.Errorf("start updated task: %v; restore configuration: %w", startErr, rollbackErr)
+		}
+		if rollbackErr := addTaskLocked(previous); rollbackErr != nil {
+			return fmt.Errorf("start updated task: %v; restart previous task: %w", startErr, rollbackErr)
+		}
+		previous.Status = true
+		if rollbackErr := file.GetDb().UpdateTask(previous); rollbackErr != nil {
+			return fmt.Errorf("start updated task: %v; persist restored task: %w", startErr, rollbackErr)
+		}
+		return fmt.Errorf("start updated task: %w; previous configuration restored", startErr)
+	}
+}
+
+func tunnelServerPorts(t *file.Tunnel) ([]int, error) {
+	if t.Ports == "" || (t.Mode != "tcp" && t.Mode != "udp") {
+		return []int{t.Port}, nil
+	}
+	if t.Target == nil {
+		return nil, errors.New("range mapping target is empty")
+	}
+	mappings, err := common.ParseTunnelPortMappings(t.Ports, t.Target.TargetStr)
+	if err != nil {
+		return nil, err
+	}
+	ports := make([]int, len(mappings))
+	for i, mapping := range mappings {
+		ports[i] = mapping.ServerPort
+	}
+	return ports, nil
+}
+
+func tunnelPortLabel(t *file.Tunnel) string {
+	if t.Ports != "" {
+		return t.Ports
+	}
+	return fmt.Sprintf("%d", t.Port)
+}
+
 // DelTask delete task
 func DelTask(id int) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
 	//if _, ok := RunList[id]; ok {
 	if _, ok := RunList.Load(id); ok {
-		if err := StopServer(id); err != nil {
+		if err := stopServerLocked(id); err != nil {
 			return err
 		}
 	}

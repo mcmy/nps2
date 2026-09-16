@@ -212,10 +212,119 @@ type Tunnel struct {
 	StripPre     string
 	ReadOnly     bool
 	Target       *Target
+	RangeParent  *Tunnel `json:"-"`
 	UserAuth     *MultiAccount
 	MultiAccount *MultiAccount
 	Health
 	sync.RWMutex
+}
+
+// Clone returns an independently editable tunnel value while retaining shared
+// runtime dependencies such as the client and rate limiters. Mutable persisted
+// values are copied so a failed edit can restore the original task safely.
+func (s *Tunnel) Clone() *Tunnel {
+	if s == nil {
+		return nil
+	}
+	s.RLock()
+	clone := &Tunnel{
+		Id:           s.Id,
+		Port:         s.Port,
+		ServerIp:     s.ServerIp,
+		Mode:         s.Mode,
+		Status:       s.Status,
+		RunStatus:    s.RunStatus,
+		Client:       s.Client,
+		Ports:        s.Ports,
+		RateLimit:    s.RateLimit,
+		RateIn:       s.RateIn,
+		RateOut:      s.RateOut,
+		NowConn:      atomic.LoadInt32(&s.NowConn),
+		Password:     s.Password,
+		Remark:       s.Remark,
+		TargetAddr:   s.TargetAddr,
+		TargetType:   s.TargetType,
+		DestAclMode:  s.DestAclMode,
+		DestAclRules: s.DestAclRules,
+		DestAclSet:   s.DestAclSet,
+		NoStore:      s.NoStore,
+		IsHttp:       s.IsHttp,
+		HttpProxy:    s.HttpProxy,
+		Socks5Proxy:  s.Socks5Proxy,
+		LocalPath:    s.LocalPath,
+		StripPre:     s.StripPre,
+		ReadOnly:     s.ReadOnly,
+		RangeParent:  s.RangeParent,
+	}
+	flow := s.Flow
+	target := s.Target
+	userAuth := s.UserAuth
+	multiAccount := s.MultiAccount
+	s.RUnlock()
+
+	if flow != nil {
+		flow.RLock()
+		clone.Flow = &Flow{ExportFlow: flow.ExportFlow, InletFlow: flow.InletFlow, FlowLimit: flow.FlowLimit, TimeLimit: flow.TimeLimit}
+		flow.RUnlock()
+	}
+	clone.Target = cloneTarget(target)
+	clone.UserAuth = cloneMultiAccount(userAuth)
+	clone.MultiAccount = cloneMultiAccount(multiAccount)
+
+	s.Health.RLock()
+	clone.Health = Health{
+		HealthCheckTimeout:  s.HealthCheckTimeout,
+		HealthMaxFail:       s.HealthMaxFail,
+		HealthCheckInterval: s.HealthCheckInterval,
+		HealthNextTime:      s.HealthNextTime,
+		HealthMap:           cloneStringIntMap(s.HealthMap),
+		HttpHealthUrl:       s.HttpHealthUrl,
+		HealthRemoveArr:     append([]string(nil), s.HealthRemoveArr...),
+		HealthCheckType:     s.HealthCheckType,
+		HealthCheckTarget:   s.HealthCheckTarget,
+	}
+	s.Health.RUnlock()
+	return clone
+}
+
+func cloneTarget(target *Target) *Target {
+	if target == nil {
+		return nil
+	}
+	target.RLock()
+	defer target.RUnlock()
+	return &Target{
+		nowIndex:      target.nowIndex,
+		TargetStr:     target.TargetStr,
+		TargetArr:     append([]string(nil), target.TargetArr...),
+		LocalProxy:    target.LocalProxy,
+		ProxyProtocol: target.ProxyProtocol,
+	}
+}
+
+func cloneMultiAccount(account *MultiAccount) *MultiAccount {
+	if account == nil {
+		return nil
+	}
+	clone := &MultiAccount{Content: account.Content}
+	if account.AccountMap != nil {
+		clone.AccountMap = make(map[string]string, len(account.AccountMap))
+		for key, value := range account.AccountMap {
+			clone.AccountMap[key] = value
+		}
+	}
+	return clone
+}
+
+func cloneStringIntMap(source map[string]int) map[string]int {
+	if source == nil {
+		return nil
+	}
+	clone := make(map[string]int, len(source))
+	for key, value := range source {
+		clone[key] = value
+	}
+	return clone
 }
 
 func (t *Tunnel) SetRateLimit(limit int) {
@@ -346,6 +455,8 @@ func NewTunnelByHost(host *Host, port int) *Tunnel {
 
 func (s *Tunnel) Update(t *Tunnel) {
 	s.ServerIp = t.ServerIp
+	s.Port = t.Port
+	s.Ports = t.Ports
 	s.Mode = t.Mode
 	s.Password = t.Password
 	s.Remark = t.Remark
@@ -370,10 +481,18 @@ func (s *Tunnel) Update(t *Tunnel) {
 }
 
 func (s *Tunnel) AddConn() {
+	if s.RangeParent != nil {
+		s.RangeParent.AddConn()
+		return
+	}
 	atomic.AddInt32(&s.NowConn, 1)
 }
 
 func (s *Tunnel) CutConn() {
+	if s.RangeParent != nil {
+		s.RangeParent.CutConn()
+		return
+	}
 	atomic.AddInt32(&s.NowConn, -1)
 }
 

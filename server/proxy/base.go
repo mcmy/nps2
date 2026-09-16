@@ -19,6 +19,14 @@ type Service interface {
 	Close() error
 }
 
+// PreparedService separates binding sockets from the blocking serve loop. It
+// lets callers report binding failures before an API operation is committed.
+type PreparedService interface {
+	Service
+	Prepare() error
+	Serve() error
+}
+
 type NetBridge interface {
 	SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (target net.Conn, err error)
 	IsServer() bool
