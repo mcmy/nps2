@@ -3,7 +3,7 @@ import JSEncrypt from 'jsencrypt';
 
 const tokenKey = 'nps-access-token';
 
-function baseFromLocation() {
+export function baseFromLocation() {
   const path = window.location.pathname.replace(/\/$/, '');
   return path.endsWith('/index.html') ? path.slice(0, -11) : path;
 }

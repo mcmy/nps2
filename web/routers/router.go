@@ -16,6 +16,7 @@ func Init() {
 	webBaseUrl := beego.AppConfig.String("web_base_url")
 	if len(webBaseUrl) > 0 {
 		ns := beego.NewNamespace(webBaseUrl,
+			beego.NSRouter("/security/keys", &controllers.PasskeyController{}, "post:Handle"),
 			beego.NSRouter("/", &controllers.ManagementController{}, "get:Index"),
 			beego.NSRouter("/management/meta", &controllers.ManagementController{}, "get:Meta"),
 			beego.NSRouter("/management/global", &controllers.ManagementController{}, "*:Global"),
@@ -27,6 +28,7 @@ func Init() {
 		)
 		beego.AddNamespace(ns)
 	} else {
+		beego.Router("/security/keys", &controllers.PasskeyController{}, "post:Handle")
 		beego.Router("/", &controllers.ManagementController{}, "get:Index")
 		beego.Router("/management/meta", &controllers.ManagementController{}, "get:Meta")
 		beego.Router("/management/global", &controllers.ManagementController{}, "*:Global")

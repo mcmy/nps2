@@ -47,4 +47,5 @@ export type PageKey =
   | 'tunnels'
   | 'hosts'
   | 'settings'
-  | 'bans';
+  | 'bans'
+  | 'security';
