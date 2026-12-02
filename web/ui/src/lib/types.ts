@@ -46,7 +46,6 @@ export type PageKey =
   | 'clients'
   | 'tunnels'
   | 'hosts'
-  | 'clientlinks'
   | 'settings'
   | 'bans'
   | 'security';

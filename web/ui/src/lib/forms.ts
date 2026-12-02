@@ -26,8 +26,7 @@ export interface ResourceSpec {
   resource: 'clients' | 'tunnels' | 'hosts';
   singular: string;
   title: string;
-  description?: string;
-  fixedMode?: 'clientlink';
+  description: string;
   searchKeys: string[];
   columns: Array<{ key: string; label: string; kind?: string }>;
   fields: FieldSpec[];
@@ -107,7 +106,7 @@ const clientAclFields: FieldSpec[] = [
   { name: 'blackiplist', label: '客户端 IP 黑名单', type: 'textarea', full: true, tab: 'security', help: '每行一个 IP 或 CIDR；留空表示不限制' },
 ];
 
-export const resourceSpecs: Record<string, ResourceSpec> = {
+export const resourceSpecs: Record<ResourceSpec['resource'], ResourceSpec> = {
   clients: {
     resource: 'clients', singular: 'client', title: '客户端', description: '管理接入节点、认证和资源配额',
     searchKeys: ['id', 'remark', 'addr', 'verify_key', 'version'],
@@ -192,23 +191,8 @@ export const resourceSpecs: Record<string, ResourceSpec> = {
   },
 };
 
-resourceSpecs.clientlinks = {
-  ...resourceSpecs.tunnels,
-  title: '客户端互联',
-  description: undefined,
-  fixedMode: 'clientlink',
-  fields: clientLinkFields,
-  columns: [
-    { key: 'id', label: 'ID', kind: 'id' }, { key: 'remark', label: '备注', kind: 'title' },
-    { key: 'client_id', label: '监听客户端', kind: 'client' }, { key: 'port', label: '监听地址', kind: 'listener' },
-    { key: 'target_client_id', label: '目标客户端', kind: 'id' }, { key: 'target_port', label: '目标端口', kind: 'number' },
-    { key: 'link_protocol', label: '协议', kind: 'linkProtocol' }, { key: 'run_status', label: '状态', kind: 'online' },
-  ],
-};
-
 export function resourceFields(spec: ResourceSpec, mode: string) {
-  const fields = spec.resource === 'tunnels' && mode === 'clientlink' ? clientLinkFields : spec.fields;
-  return spec.fixedMode ? fields.filter(field => field.name !== 'mode') : fields;
+  return spec.resource === 'tunnels' && mode === 'clientlink' ? clientLinkFields : spec.fields;
 }
 
 export function valueFor(item: AnyRecord | null, field: FieldSpec) {

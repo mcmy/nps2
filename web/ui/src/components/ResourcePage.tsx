@@ -55,8 +55,7 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
       if (search.trim()) params.set('search', search.trim());
       if (sort) params.set('sort', sort);
       if (clientFilter && (spec.resource === 'tunnels' || spec.resource === 'hosts')) params.set('client_id', clientFilter);
-      const mode = spec.fixedMode || modeFilter;
-      if (mode && spec.resource === 'tunnels') { params.set('mode', mode); params.set('type', mode); }
+      if (modeFilter && spec.resource === 'tunnels') { params.set('mode', modeFilter); params.set('type', modeFilter); }
       const data = await request<ResourceList | AnyRecord[]>(`${entry.path}?${params}`, { method: entry.method });
       const list = Array.isArray(data) ? data : Array.isArray(data.items) ? data.items : Array.isArray((data as AnyRecord).rows) ? (data as AnyRecord).rows : [];
       setItems(list.map((item: AnyRecord) => adaptLegacyItem(spec.resource, normalizeLegacyKeys(item) as AnyRecord)));
@@ -64,7 +63,7 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
       setSelected(new Set());
     } catch (error) { notify((error as Error).message, 'error'); }
     finally { setLoading(false); }
-  }, [actions, clientFilter, modeFilter, notify, order, page, pageSize, search, sort, spec.fixedMode, spec.resource]);
+  }, [actions, clientFilter, modeFilter, notify, order, page, pageSize, search, sort, spec.resource]);
 
   useEffect(() => { const timer = window.setTimeout(() => void load(), search ? 250 : 0); return () => window.clearTimeout(timer); }, [load, search]);
   useEffect(() => { updateHashQuery({ page, limit: pageSize, sort, order, client_id: clientFilter, mode: modeFilter, search }); }, [clientFilter, modeFilter, order, page, pageSize, search, sort]);
@@ -160,15 +159,15 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
   const allFilteredSelected = filtered.length > 0 && filtered.every(item => selected.has(Number(item.id)));
 
   return <div className="page-enter resource-page">
-    <header className="page-header"><div><h1>{t(spec.title)}</h1>{spec.description && <p>{t(spec.description)}</p>}</div><div className="page-actions">
+    <header className="page-header"><div><h1>{t(spec.title)}</h1><p>{t(spec.description)}</p></div><div className="page-actions">
       <button className="icon-btn" onClick={() => void load()} aria-label={t('刷新')} title={t('刷新')}><RefreshCw /></button>
       {has('clear_all') && <button className="btn" disabled={!items.length} onClick={() => askBatch('clear', true)}><RotateCcw />{t('全部重置流量')}</button>}
       {has('ping') && <button className="btn" disabled={!filtered.some(item => resourceID(item) > 0) || busy} onClick={async () => { setBusy(true); try { for (const item of filtered) { const id = resourceID(item); if (id > 0) await actionRequest(actions, spec.resource, 'ping', { id }, { id }); } notify(t('延迟测试完成')); } catch (error) { notify((error as Error).message, 'error'); } finally { setBusy(false); } }}><Activity />{t('测试可见客户端')}</button>}
       {has('create') && <button className="btn primary" onClick={() => setEditor({ item: null })}><Plus />{t('新增')}</button>}
     </div></header>
     <div className="toolbar"><div className="search"><Search /><input value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder={language === 'en' ? `Search ${t(spec.title).toLowerCase()}` : `搜索${spec.title}`} aria-label={language === 'en' ? `Search ${t(spec.title).toLowerCase()}` : `搜索${spec.title}`} /></div>
-      {(spec.resource === 'tunnels' || spec.resource === 'hosts') && <label className="toolbar-filter"><Filter size={14} /><input value={clientFilter} onChange={event => { setClientFilter(event.target.value); setPage(1); }} placeholder={t(spec.fixedMode ? '监听客户端 ID' : '客户端 ID')} aria-label={t(spec.fixedMode ? '监听客户端 ID' : '客户端 ID')} inputMode="numeric" /></label>}
-      {spec.resource === 'tunnels' && !spec.fixedMode && <select className="toolbar-select" value={modeFilter} onChange={event => { setModeFilter(event.target.value); setPage(1); }} aria-label={t('模式筛选')}><option value="">{t('全部模式')}</option>{modeOptions.map(option => <option key={option.value} value={option.value}>{t(option.label)}</option>)}</select>}
+      {(spec.resource === 'tunnels' || spec.resource === 'hosts') && <label className="toolbar-filter"><Filter size={14} /><input value={clientFilter} onChange={event => { setClientFilter(event.target.value); setPage(1); }} placeholder={t('客户端 ID')} aria-label={t('客户端 ID')} inputMode="numeric" /></label>}
+      {spec.resource === 'tunnels' && <select className="toolbar-select" value={modeFilter} onChange={event => { setModeFilter(event.target.value); setPage(1); }} aria-label={t('模式筛选')}><option value="">{t('全部模式')}</option>{modeOptions.map(option => <option key={option.value} value={option.value}>{t(option.label)}</option>)}</select>}
       <span className="toolbar-count">{loading ? t('载入中') : `${total} ${t('项')}`}</span></div>
     {canBatch && selectedItems.length > 0 && <div className="bulk-bar"><strong>{selectedItems.length} {t('项已选择')}</strong><div className="bulk-actions">
       {(has('status') || has('start') && has('stop')) && <><button className="btn" onClick={() => askBatch('start')}><Play />{t('启动')}</button><button className="btn" onClick={() => askBatch('stop')}><Square />{t('停止')}</button></>}
@@ -206,7 +205,7 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
 function ResourceEditor({ discovery, actions, spec, item, creating = false, busy, notify, onClose, onSave }: { discovery: Discovery; actions: Map<string, ActionEntry>; spec: ResourceSpec; item: AnyRecord | null; creating?: boolean; busy: boolean; notify: (message: string, type?: 'success' | 'error') => void; onClose: () => void; onSave: (body: AnyRecord, item: AnyRecord | null) => void }) {
   const { language, t } = useI18n();
   const [tab, setTab] = useState(spec.tabs[0].key);
-  const [mode, setMode] = useState(String(spec.fixedMode || item?.mode || (spec.resource === 'tunnels' ? 'tcp' : '')));
+  const [mode, setMode] = useState(String(item?.mode || (spec.resource === 'tunnels' ? 'tcp' : '')));
   const [createVerifyKey] = useState(() => spec.resource === 'clients' && !item ? generateVerifyKey() : '');
   const [clientOptions, setClientOptions] = useState<(SelectOption & { temporary?: boolean })[]>([]);
   const [clientId, setClientId] = useState(String(item?.client_id ?? ''));
@@ -263,7 +262,6 @@ function ResourceEditor({ discovery, actions, spec, item, creating = false, busy
     }
     try {
       const body = formBody(form, fields, editing ? item : null);
-      if (spec.fixedMode) body.mode = spec.fixedMode;
       onSave(body, editing ? item : null);
     } catch (error) { notify((error as Error).message, 'error'); }
   }
@@ -530,7 +528,7 @@ function isEnabled(item: AnyRecord, resource: string) {
 }
 
 function renderCell(item: AnyRecord, key: string, kind = '', t: (value: string) => string) {
-  const value = key === 'target_port' ? item.target_port ?? item.port : item[key];
+  const value = item[key];
   if (kind === 'title') return <div><div className="cell-title">{value || t('未命名')}</div>{item.id && key !== 'username' && <div className="cell-sub">#{item.id}</div>}</div>;
   if (kind === 'online' || kind === 'inverseOnline') {
     const enabled = kind === 'inverseOnline' ? !value : !!value;
@@ -539,11 +537,6 @@ function renderCell(item: AnyRecord, key: string, kind = '', t: (value: string) 
   if (kind === 'bytes') return <span className="mono">{formatBytes(Number(value || 0), key.includes('rate'))}{key.includes('rate') && '/s'}</span>;
   if (kind === 'time') return formatDateTime(value, t('无限制'), { dateStyle: 'short', timeStyle: 'short' });
   if (kind === 'client') return String(item.client?.remark || value || '-');
-  if (kind === 'listener') {
-    const address = item.server_ip || '127.0.0.1';
-    return <span className="mono">{address.includes(':') ? `[${address}]` : address}:{value}</span>;
-  }
-  if (kind === 'linkProtocol') return clientLinkProtocolLabel(value);
   if (key === 'target' && item.mode === 'clientlink') return <span className="mono">#{item.target_client_id}:{item.target_port ?? item.port} · {clientLinkProtocolLabel(item.link_protocol)}</span>;
   if (kind === 'mono' || kind === 'id' || kind === 'number') return <span className="mono">{String(value ?? '-')}</span>;
   if (kind === 'mode') return <span className="badge mode-badge">{modeLabel(value, t)}</span>;
@@ -638,6 +631,6 @@ function sortFieldForResource(resource: string, key: string) {
   const common: Record<string, string> = { id: 'Id', remark: 'Remark', client_id: 'Client.Id', target: 'Target.TargetStr', port: 'Port', mode: 'Mode', status: 'Status', is_connect: 'IsConnect', now_conn: 'NowConn', expire_at: 'ExpireAt', total_bytes: 'TotalFlow', service_total_bytes: 'TotalFlow', now_rate_total_bps: 'NowRate', service_now_rate_total_bps: 'NowRate', run_status: 'Status' };
   if (resource === 'clients') return ({ ...common, addr: 'Addr', version: 'Version', total_now_rate_total_bps: 'NowRate' } as Record<string, string>)[key] || 'Id';
   if (resource === 'hosts') return ({ ...common, host: 'Host', is_close: 'Status' } as Record<string, string>)[key] || 'Id';
-  if (resource === 'tunnels') return ({ ...common, run_status: 'RunStatus', target_client_id: 'TargetClientId', target_port: 'TargetPort', link_protocol: 'LinkProtocol' } as Record<string, string>)[key] || 'Id';
+  if (resource === 'tunnels') return ({ ...common, run_status: 'RunStatus' } as Record<string, string>)[key] || 'Id';
   return common[key] || 'Id';
 }

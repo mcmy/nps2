@@ -1,4 +1,4 @@
-import { Ban, Cable, ChevronRight, CircleGauge, CircleHelp, Globe2, KeyRound, Languages, LogOut, Menu, Moon, Network, RefreshCw, ServerCog, Settings, Sun, Workflow, type LucideIcon } from 'lucide-react';
+import { Ban, Cable, ChevronRight, CircleGauge, CircleHelp, Globe2, KeyRound, Languages, LogOut, Menu, Moon, Network, RefreshCw, ServerCog, Settings, Sun, type LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { actionMap, clearAccessToken, getDiscovery } from '../lib/api';
 import { resourceSpecs } from '../lib/forms';
@@ -13,7 +13,7 @@ import { Toasts, type ToastItem } from './Overlay';
 
 const pageInfo: Record<PageKey, { label: string; icon: LucideIcon }> = {
   dashboard: { label: '运行概览', icon: CircleGauge }, clients: { label: '客户端', icon: Cable }, tunnels: { label: '隧道', icon: Network },
-  hosts: { label: '域名代理', icon: Globe2 }, clientlinks: { label: '客户端互联', icon: Workflow }, settings: { label: '全局设置', icon: Settings },
+  hosts: { label: '域名代理', icon: Globe2 }, settings: { label: '全局设置', icon: Settings },
   security: { label: '安全密钥', icon: KeyRound },
   bans: { label: '封禁列表', icon: Ban },
 };
@@ -26,7 +26,7 @@ function AppContent() {
   const { language, setLanguage, t } = useI18n();
   const [discovery, setDiscovery] = useState<Discovery | null>(null);
   const [error, setError] = useState('');
-  const [page, setPage] = useState<PageKey>(hashPage());
+  const [page, setPage] = useState<PageKey>(hashPage);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => typeof localStorage !== 'undefined' && localStorage.getItem('nps-theme') === 'dark' ? 'dark' : 'light');
@@ -42,7 +42,6 @@ function AppContent() {
     const available: PageKey[] = [];
     if (discovery.routes.overview || discovery.routes.dashboard || discovery.routes.status) available.push('dashboard');
     if (actions.has('clients:list')) available.push('clients'); if (actions.has('tunnels:list')) available.push('tunnels'); if (actions.has('hosts:list')) available.push('hosts');
-    if (discovery.session.is_admin && actions.has('tunnels:list')) available.push('clientlinks');
     available.push('security');
     if (actions.has('settings_global:read')) available.push('settings'); if (actions.has('security_bans:list')) available.push('bans');
     return available;
@@ -77,11 +76,16 @@ function renderPage(page: PageKey, discovery: Discovery, actions: ReturnType<typ
   if (page === 'bans') return <BanList actions={actions} notify={notify} />;
   return <ResourcePage discovery={discovery} actions={actions} spec={resourceSpecs[page]} notify={notify} />;
 }
-export function hashQuery() {
-  const raw = window.location.hash.replace(/^#\/?/, '');
-  return new URLSearchParams(raw.slice(raw.indexOf('?') + 1));
+function hashPage(): PageKey {
+  const [page, query] = window.location.hash.replace(/^#\/?/, '').split('?');
+  if (page === 'clientlinks') {
+    const params = new URLSearchParams(query);
+    params.set('mode', 'clientlink');
+    window.history.replaceState(window.history.state, '', `#/tunnels?${params}`);
+    return 'tunnels';
+  }
+  return pageInfo[page as PageKey] ? page as PageKey : 'dashboard';
 }
-function hashPage(): PageKey { const value = window.location.hash.replace(/^#\/?/, '').split('?')[0] as PageKey; return pageInfo[value] ? value : 'dashboard'; }
 export function navigate(page: PageKey, params: Record<string, string | number | undefined> = {}) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) if (value !== undefined && String(value) !== '') query.set(key, String(value));

@@ -252,7 +252,6 @@ const english: Record<string, string> = {
   '黑名单': 'Blocklist',
   '客户端 ID': 'Client ID',
   '监听客户端': 'Listening client',
-  '监听客户端 ID': 'Listening client ID',
   '选择客户端': 'Select a client',
   '监听地址': 'Listen address',
   '监听端口': 'Listen port',
