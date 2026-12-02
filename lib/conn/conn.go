@@ -266,6 +266,12 @@ func (s *Conn) GetConfigInfo() (c *file.Client, err error) {
 // GetTaskInfo get task info
 func (s *Conn) GetTaskInfo() (t *file.Tunnel, err error) {
 	err = s.getInfo(&t)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, errors.New("invalid task info")
+	}
 	t.Id = int(file.GetDb().JsonDb.GetTaskId())
 	t.NoStore = true
 	t.Flow = new(file.Flow)

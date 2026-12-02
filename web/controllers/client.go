@@ -3,7 +3,6 @@ package controllers
 import (
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/beego/beego"
@@ -76,8 +75,11 @@ func (s *ClientController) Add() {
 				FlowLimit:  int64(s.GetIntNoErr("flow_limit")),
 				TimeLimit:  common.GetTimeNoErrByStr(s.getEscapeString("time_limit")),
 			},
-			BlackIpList: RemoveRepeatedElement(strings.Split(s.getEscapeString("blackiplist"), "\r\n")),
-			CreateTime:  time.Now().Format("2006-01-02 15:04:05"),
+			CreateTime: time.Now().Format("2006-01-02 15:04:05"),
+		}
+		if err := t.BlackIpList.Set(s.GetString("blackiplist")); err != nil {
+			s.AjaxErr(err.Error())
+			return
 		}
 		if err := file.GetDb().NewClient(t); err != nil {
 			s.AjaxErr(err.Error())
@@ -122,7 +124,7 @@ func (s *ClientController) Edit() {
 			s.error()
 		} else {
 			s.Data["c"] = c
-			s.Data["BlackIpList"] = strings.Join(c.BlackIpList, "\r\n")
+			s.Data["BlackIpList"] = c.BlackIpList.Text("\r\n")
 		}
 		s.SetInfo("edit client")
 		s.display()
@@ -138,11 +140,16 @@ func (s *ClientController) Edit() {
 					return
 				}
 			}
-			if s.GetSession("isAdmin").(bool) {
-				if !file.GetDb().VerifyVkey(s.getEscapeString("vkey"), c.Id) {
-					s.AjaxErr("Vkey duplicate, please reset")
-					return
-				}
+			isAdmin := s.GetSession("isAdmin").(bool)
+			if isAdmin && !file.GetDb().VerifyVkey(s.getEscapeString("vkey"), c.Id) {
+				s.AjaxErr("Vkey duplicate, please reset")
+				return
+			}
+			if err := c.BlackIpList.Set(s.GetString("blackiplist")); err != nil {
+				s.AjaxErr(err.Error())
+				return
+			}
+			if isAdmin {
 				file.Blake2bVkeyIndex.Remove(crypt.Blake2b(c.VerifyKey))
 				c.VerifyKey = s.getEscapeString("vkey")
 				file.Blake2bVkeyIndex.Add(crypt.Blake2b(c.VerifyKey), c.Id)
@@ -162,7 +169,7 @@ func (s *ClientController) Edit() {
 			c.Cnf.Compress = common.GetBoolByStr(s.getEscapeString("compress"))
 			c.Cnf.Crypt = s.GetBoolNoErr("crypt")
 			b, err := beego.AppConfig.Bool("allow_user_change_username")
-			if s.GetSession("isAdmin").(bool) || (err == nil && b) {
+			if isAdmin || (err == nil && b) {
 				c.WebUserName = s.getEscapeString("web_username")
 			}
 			c.WebPassword = s.getEscapeString("web_password")
@@ -185,34 +192,10 @@ func (s *ClientController) Edit() {
 				c.Rate.Start()
 			}
 
-			c.BlackIpList = RemoveRepeatedElement(strings.Split(s.getEscapeString("blackiplist"), "\r\n"))
 			file.GetDb().JsonDb.StoreClientsToJsonFile()
 		}
 		s.AjaxOk("save success")
 	}
-}
-
-func RemoveRepeatedElement(arr []string) (newArr []string) {
-	if len(arr) == 0 {
-		return nil
-	}
-
-	// Keep the same behavior as before: preserve the *last* occurrence
-	// of each element (e.g. [a,b,a] -> [b,a]).
-	seen := make(map[string]struct{}, len(arr))
-	newArr = make([]string, 0, len(arr))
-	for i := len(arr) - 1; i >= 0; i-- {
-		if _, ok := seen[arr[i]]; ok {
-			continue
-		}
-		seen[arr[i]] = struct{}{}
-		newArr = append(newArr, arr[i])
-	}
-
-	for i, j := 0, len(newArr)-1; i < j; i, j = i+1, j-1 {
-		newArr[i], newArr[j] = newArr[j], newArr[i]
-	}
-	return
 }
 
 func clearClientStatus(c *file.Client, name string) {
@@ -315,11 +298,9 @@ func (s *ClientController) ChangeStatus() {
 
 func (s *ClientController) Del() {
 	id := s.GetIntNoErr("id")
-	if err := file.GetDb().DelClient(id); err != nil {
+	if err := server.DeleteClient(id); err != nil {
 		s.AjaxErr("delete error")
 	}
-	server.DelTunnelAndHostByClientId(id, false)
-	server.DelClientConnect(id)
 	s.AjaxOk("delete success")
 }
 

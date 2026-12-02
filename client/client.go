@@ -37,6 +37,8 @@ type TRPClient struct {
 	cancel         context.CancelFunc
 	healthChecker  *HealthChecker
 	once           sync.Once
+	clientLinkKey  []byte
+	clientLinkMux  any
 }
 
 // NewRPClient new client
@@ -288,7 +290,7 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 					return
 				}
 				c := conn.NewQuicStreamConn(stream, sess)
-				go s.handleChan(c)
+				go s.handleChan(c, false)
 			}
 		default: // KCP
 			udpTunnel, err := kcpListener.AcceptKCP()
@@ -311,7 +313,7 @@ func (s *TRPClient) newUdpConn(localAddr, rAddr string, md5Password string) {
 			//read link info from remote
 			tunnel := mux.NewMux(udpTunnel, "kcp", s.disconnectTime, true)
 			conn.Accept(tunnel, func(c net.Conn) {
-				go s.handleChan(c)
+				go s.handleChan(c, false)
 			})
 			logs.Trace("P2P connection closed, remote %v", udpTunnel.RemoteAddr())
 			_ = tunnel.Close()
@@ -337,6 +339,9 @@ func (s *TRPClient) newChan() {
 	if s.uuid == "" {
 		s.uuid = uuid
 	}
+	if Ver > 6 && uuid != "" && s.vKey != "" {
+		s.clientLinkKey = conn.ClientLinkSessionKey(s.vKey, uuid)
+	}
 	err = SendType(tunnel, common.WORK_CHAN, s.uuid)
 	if err != nil {
 		logs.Error("Failed to send type to server %s error: %v", s.svrAddr, err)
@@ -357,6 +362,7 @@ func (s *TRPClient) newChan() {
 	} else {
 		s.tunnel = mux.NewMux(tunnel.Conn, s.bridgeConnType, s.disconnectTime, true)
 	}
+	s.clientLinkMux = s.tunnel
 
 	go func() {
 		defer func() { _ = tunnel.Close() }()
@@ -386,16 +392,23 @@ func (s *TRPClient) newChan() {
 				s.Close()
 				return
 			}
-			go s.handleChan(src)
+			go s.handleChan(src, true)
 		}
 	}()
 }
 
-func (s *TRPClient) handleChan(src net.Conn) {
+func (s *TRPClient) handleChan(src net.Conn, bridgeStream bool) {
 	lk, err := conn.NewConn(src).GetLinkInfo()
 	if err != nil || lk == nil {
 		_ = src.Close()
 		logs.Error("get connection info from server error %v", err)
+		return
+	}
+	if lk.ConnType == conn.ClientLinkListen || lk.ConnType == conn.ClientLinkDial {
+		defer src.Close()
+		if bridgeStream && s.clientLinkKey != nil {
+			s.handleClientLinkCommand(src, lk.ConnType)
+		}
 		return
 	}
 	//ack

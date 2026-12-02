@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -16,7 +17,11 @@ func (s *IndexController) GetTunnel() {
 	start, length := s.GetAjaxParams()
 	taskType := s.getEscapeString("type")
 	clientId := s.GetIntNoErr("client_id")
-	list, cnt := server.GetTunnel(start, length, taskType, clientId, s.getEscapeString("search"), s.getEscapeString("sort"), s.getEscapeString("order"))
+	isAdmin := s.GetSession("isAdmin") == true
+	if !isAdmin {
+		clientId = s.GetSession("clientId").(int)
+	}
+	list, cnt := server.GetTunnel(start, length, taskType, clientId, s.getEscapeString("search"), s.getEscapeString("sort"), s.getEscapeString("order"), isAdmin)
 	s.AjaxTable(list, cnt, cnt, nil)
 }
 
@@ -60,14 +65,14 @@ func (s *IndexController) Add() {
 				return
 			}
 		}
-		if port <= 0 {
+		if port <= 0 && mode != file.ModeClientLink {
 			port = tool.GenerateServerPort(mode)
 		}
 		mappings = []common.TunnelPortMapping{{ServerPort: port, Target: targetStr}}
 	}
 
 	for _, mapping := range mappings {
-		if !tool.TestServerPort(mapping.ServerPort, mode) {
+		if mode != file.ModeClientLink && !tool.TestServerPort(mapping.ServerPort, mode) {
 			s.AjaxErr(fmt.Sprintf("服务端口 %d 无法打开，可能已被占用或不在允许范围内", mapping.ServerPort))
 			return
 		}
@@ -136,6 +141,10 @@ func (s *IndexController) Add() {
 		RateLimit: rateLimit,
 		Client:    client,
 	}
+	if err := s.applyClientLink(t); err != nil {
+		s.AjaxErr(err.Error())
+		return
+	}
 	if isRangeMapping {
 		t.Ports = portSpec
 	}
@@ -160,6 +169,9 @@ func (s *IndexController) GetOneTunnel() {
 		data["code"] = 0
 	} else {
 		data["code"] = 1
+		if t.Mode == file.ModeClientLink {
+			t = server.ClientLinkSnapshot(t)
+		}
 		data["data"] = t
 	}
 	s.Data["json"] = data
@@ -252,10 +264,10 @@ func (s *IndexController) Edit() {
 				return
 			}
 		}
-		if editedPort <= 0 {
+		if editedPort <= 0 && requestedMode != file.ModeClientLink {
 			editedPort = tool.GenerateServerPort(requestedMode)
 		}
-		if _, unchanged := oldPorts[editedPort]; !unchanged && !tool.TestServerPort(editedPort, requestedMode) {
+		if _, unchanged := oldPorts[editedPort]; !unchanged && requestedMode != file.ModeClientLink && !tool.TestServerPort(editedPort, requestedMode) {
 			s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
 			return
 		}
@@ -294,7 +306,11 @@ func (s *IndexController) Edit() {
 	}
 	t.Target.ProxyProtocol = s.GetIntNoErr("proxy_protocol")
 	t.Target.LocalProxy = (clientId > 0 && s.GetBoolNoErr("local_proxy") && allowLocal) || clientId <= 0
-	if err := server.ReplaceTask(id, t); err != nil {
+	if err := s.applyClientLink(t); err != nil {
+		s.AjaxErr(err.Error())
+		return
+	}
+	if err := server.ReplaceTask(id, t, s.GetBoolNoErr("flow_reset")); err != nil {
 		s.AjaxErr(err.Error())
 		return
 	}
@@ -350,6 +366,9 @@ func (s *IndexController) Start() {
 		s.AjaxOk("start success")
 	}
 	if err := server.StartTask(id); err != nil {
+		if errors.Is(err, file.ErrClientLinkRouteCycle) {
+			s.AjaxErr(err.Error())
+		}
 		if err.Error() == "the port open error" {
 			s.AjaxErr("The port cannot be opened because it may has been occupied or is no longer allowed.")
 		}

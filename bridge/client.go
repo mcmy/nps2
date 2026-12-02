@@ -96,15 +96,16 @@ const connectGraceProtectWindow = 3 * time.Second
 const nodeJoinGraceProtectWindow = 3 * time.Second
 
 type Node struct {
-	mu        sync.RWMutex
-	Client    *Client
-	UUID      string
-	Version   string
-	BaseVer   int
-	signal    *conn.Conn
-	tunnel    any //*mux.Mux or *quic.Conn
-	retryTime int
-	joinNano  int64
+	mu         sync.RWMutex
+	Client     *Client
+	UUID       string
+	Version    string
+	BaseVer    int
+	signal     *conn.Conn
+	tunnel     any //*mux.Mux or *quic.Conn
+	clientLink *clientLinkSession
+	retryTime  int
+	joinNano   int64
 }
 
 func NewNode(uuid, vs string, bv int) *Node {
@@ -130,11 +131,11 @@ func (n *Node) AddNode(node *Node) {
 		n.BaseVer = node.BaseVer
 	}
 	n.touchJoinTime()
-	if node.signal != nil {
+	if node.signal != nil && (n.clientLink == nil || n.clientLink == node.clientLink) {
 		n.addSignal(node.signal)
 	}
 	if node.tunnel != nil {
-		n.addTunnel(node.tunnel)
+		n.addTunnel(node.tunnel, node.clientLink)
 	}
 }
 
@@ -142,6 +143,16 @@ func (n *Node) AddSignal(signal *conn.Conn) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.addSignal(signal)
+}
+
+func (n *Node) addClientLinkSignal(signal *conn.Conn, session *clientLinkSession) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.clientLink != session {
+		return false
+	}
+	n.addSignal(signal)
+	return true
 }
 
 func (n *Node) addSignal(signal *conn.Conn) {
@@ -153,15 +164,24 @@ func (n *Node) addSignal(signal *conn.Conn) {
 }
 
 func (n *Node) AddTunnel(tunnel any) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.addTunnel(tunnel)
+	n.addSessionTunnel(tunnel, nil)
 }
 
-func (n *Node) addTunnel(tunnel any) {
+func (n *Node) addSessionTunnel(tunnel any, session *clientLinkSession) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.addTunnel(tunnel, session)
+}
+
+func (n *Node) addTunnel(tunnel any, session *clientLinkSession) {
 	if n.tunnel != tunnel {
+		if n.clientLink != nil && n.signal != nil {
+			_ = n.signal.Close()
+			n.signal = nil
+		}
 		_ = n.closeTunnel("override")
 		n.tunnel = tunnel
+		n.clientLink = session
 		n.touchJoinTime()
 	}
 }
@@ -243,13 +263,33 @@ func (n *Node) Retry() bool {
 func (n *Node) Close() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.close()
+	return nil
+}
+
+func (n *Node) closeIfSignal(signal *conn.Conn) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.signal == signal {
+		n.close()
+	}
+}
+
+func (n *Node) closeIfTunnel(tunnel any) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.tunnel == tunnel {
+		n.close()
+	}
+}
+
+func (n *Node) close() {
 	_ = n.closeTunnel("node close")
 	if n.signal != nil {
 		_ = n.signal.Close()
 		n.signal = nil
 	}
 	n.retryTime = retryTimeMax
-	return nil
 }
 
 func (n *Node) closeTunnel(err string) error {
@@ -262,6 +302,7 @@ func (n *Node) closeTunnel(err string) error {
 		default:
 		}
 		n.tunnel = nil
+		n.clientLink = nil
 	}
 	return nil
 }
@@ -475,6 +516,33 @@ func (c *Client) GetNodeByUUID(uuid string) (*Node, bool) {
 	}
 	node, ok := raw.(*Node)
 	return node, ok
+}
+
+func (c *Client) uniqueClientLinkSession() (*clientLinkSession, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var session *clientLinkSession
+	var online int
+	c.nodes.Range(func(_, value any) bool {
+		node := value.(*Node)
+		node.mu.RLock()
+		defer node.mu.RUnlock()
+		if node.isOnline() {
+			online++
+			session = node.clientLink
+		}
+		return online < 2
+	})
+	if online > 1 {
+		return nil, fmt.Errorf("client %d has multiple online nodes", c.Id)
+	}
+	if online == 0 {
+		return nil, fmt.Errorf("client %d: %w", c.Id, ErrClientLinkOffline)
+	}
+	if session == nil {
+		return nil, fmt.Errorf("client %d has not negotiated clientlink support; check NPC version and clock", c.Id)
+	}
+	return session, nil
 }
 
 func (c *Client) NodeCount() int {

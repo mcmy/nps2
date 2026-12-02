@@ -27,16 +27,8 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 	}
 
 	// If IP is restricted, do IP verification
-	if s.ipVerify {
-		ip := common.GetIpByAddr(link.RemoteAddr)
-		ipValue, ok := s.Register.Load(ip)
-		if !ok {
-			return nil, fmt.Errorf("the ip %s is not in the validation list", ip)
-		}
-
-		if !ipValue.(time.Time).After(time.Now()) {
-			return nil, fmt.Errorf("the validity of the ip %s has expired", ip)
-		}
+	if err := s.verifyLinkRemote(link.RemoteAddr); err != nil {
+		return nil, err
 	}
 
 	clientValue, ok := s.Client.Load(clientId)
@@ -190,4 +182,19 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 	}
 
 	return
+}
+
+func (s *Bridge) verifyLinkRemote(remote string) error {
+	if !s.ipVerify {
+		return nil
+	}
+	ip := common.GetIpByAddr(remote)
+	ipValue, ok := s.Register.Load(ip)
+	if !ok {
+		return fmt.Errorf("the ip %s is not in the validation list", ip)
+	}
+	if !ipValue.(time.Time).After(time.Now()) {
+		return fmt.Errorf("the validity of the ip %s has expired", ip)
+	}
+	return nil
 }

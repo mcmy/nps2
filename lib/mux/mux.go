@@ -1,6 +1,7 @@
 package mux
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -140,6 +141,13 @@ func nextPingDelay() time.Duration {
 }
 
 func (s *Mux) NewConn() (*Conn, error) {
+	return s.NewConnContext(context.Background())
+}
+
+func (s *Mux) NewConnContext(ctx context.Context) (*Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.IsClosed() {
 		return nil, errors.New("the mux has closed")
 	}
@@ -177,6 +185,9 @@ func (s *Mux) NewConn() (*Conn, error) {
 	case <-timer.C:
 		conn.closeLocal()
 		return nil, errors.New("create connection timeout")
+	case <-ctx.Done():
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 }
 

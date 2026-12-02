@@ -96,7 +96,7 @@ func (s *Bridge) GetHealthFromClient(id int, c *conn.Conn, client *Client, node 
 	}
 	//s.DelClient(id)
 	//_ = c.Close()
-	_ = node.Close()
+	node.closeIfSignal(c)
 	client.RemoveOfflineNodes(false)
 }
 

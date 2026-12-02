@@ -30,6 +30,8 @@ var (
 	once            sync.Once
 	HttpProxyCache  = index.NewAnyIntIndex()
 	taskLifecycleMu sync.Mutex
+	// Guarded by taskLifecycleMu. An edit releases the global lock during NPC I/O.
+	clientLinkEdits = make(map[int]chan struct{})
 )
 
 const pingTimeout = 15 * time.Second
@@ -227,6 +229,10 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		service = proxy.NewTunnelModeServer(proxy.HandleTrans, Bridge, c, allowLocalProxy)
 	case "udp":
 		service = proxy.NewUdpModeServer(Bridge, c, allowLocalProxy)
+	case file.ModeClientLink:
+		if Bridge != nil {
+			service = proxy.NewClientLinkServer(Bridge, c)
+		}
 	case "webServer":
 		InitFromDb()
 		t := &file.Tunnel{
@@ -251,19 +257,27 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 
 // StopServer stop server
 func StopServer(id int) error {
-	taskLifecycleMu.Lock()
+	lockTaskLifecycle(id)
 	defer taskLifecycleMu.Unlock()
 	return stopServerLocked(id)
 }
 
 func stopServerLocked(id int) error {
-	if t, err := file.GetDb().GetTask(id); err != nil {
+	t, err := file.GetDb().GetTask(id)
+	if err != nil {
 		return err
+	}
+	if t.Mode == file.ModeClientLink {
+		// Persist final counters after the remote listener and its streams close.
+		defer func() {
+			t.Status = false
+			_ = file.GetDb().UpdateTask(t)
+		}()
 	} else {
 		t.Status = false
-		logs.Info("close port %d,remark %s,client id %d,task id %d", t.Port, t.Remark, t.Client.Id, t.Id)
 		_ = file.GetDb().UpdateTask(t)
 	}
+	logs.Info("close port %d,remark %s,client id %d,task id %d", t.Port, t.Remark, t.Client.Id, t.Id)
 	//if v, ok := RunList[id]; ok {
 	if v, ok := RunList.Load(id); ok {
 		if svr, ok := v.(proxy.Service); ok {
@@ -283,7 +297,7 @@ func stopServerLocked(id int) error {
 
 // AddTask add task
 func AddTask(t *file.Tunnel) error {
-	taskLifecycleMu.Lock()
+	lockTaskLifecycle(t.Id)
 	defer taskLifecycleMu.Unlock()
 	return addTaskLocked(t)
 }
@@ -294,6 +308,11 @@ func addTaskLocked(t *file.Tunnel) error {
 		//RunList[t.Id] = nil
 		RunList.Store(t.Id, nil)
 		return nil
+	}
+	if t.Mode == file.ModeClientLink {
+		if existing, _ := RunList.Load(t.Id); existing != nil {
+			return nil
+		}
 	}
 	ports, err := tunnelServerPorts(t)
 	if err != nil {
@@ -344,7 +363,7 @@ func addTaskLocked(t *file.Tunnel) error {
 
 // StartTask start task
 func StartTask(id int) error {
-	taskLifecycleMu.Lock()
+	lockTaskLifecycle(id)
 	defer taskLifecycleMu.Unlock()
 	if t, err := file.GetDb().GetTask(id); err != nil {
 		return err
@@ -362,26 +381,50 @@ func StartTask(id int) error {
 // ReplaceTask swaps a persisted task and its runtime as one lifecycle
 // operation. If the new listener cannot start, the previous configuration is
 // restored and restarted when it was enabled.
-func ReplaceTask(id int, next *file.Tunnel) error {
-	taskLifecycleMu.Lock()
+func ReplaceTask(id int, next *file.Tunnel, resetFlow ...bool) error {
+	lockTaskLifecycle(id)
 	defer taskLifecycleMu.Unlock()
 
 	persisted, err := file.GetDb().GetTask(id)
 	if err != nil {
 		return err
 	}
-	// Capture the rollback value under the lifecycle lock so counters and other
-	// mutable state are as recent as possible when the old listener is stopped.
-	previous := persisted.Clone()
-	shouldRun := previous.Status
+	clientLink := persisted.Mode == file.ModeClientLink || next.Mode == file.ModeClientLink
+	if next.Mode == file.ModeClientLink {
+		if err := next.ValidateClientLink(); err != nil {
+			return err
+		}
+		if _, _, err := file.GetDb().GetClientLinkClients(next); err != nil {
+			return err
+		}
+	}
+	shouldRun := persisted.Status
+	if shouldRun && next.Mode == file.ModeClientLink {
+		if Bridge == nil {
+			return errors.New("客户端互联服务尚未启动")
+		}
+		if current, ok := RunList.Load(id); ok {
+			if service, ok := current.(proxy.Service); ok {
+				return replaceEnabledClientLink(Bridge, persisted, next, service, len(resetFlow) > 0 && resetFlow[0])
+			}
+		}
+	}
 
-	if current, ok := RunList.Load(previous.Id); ok {
+	if current, ok := RunList.Load(id); ok {
 		if service, ok := current.(proxy.Service); ok {
 			if err := service.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 				return fmt.Errorf("stop previous task: %w", err)
 			}
 		}
-		RunList.CompareAndDelete(previous.Id, current)
+		RunList.CompareAndDelete(id, current)
+	}
+	previous := persisted.Clone()
+	if clientLink {
+		next.NowConn = 0
+		if (len(resetFlow) == 0 || !resetFlow[0]) && previous.Flow != nil && next.Flow != nil {
+			next.Flow.InletFlow = previous.Flow.InletFlow
+			next.Flow.ExportFlow = previous.Flow.ExportFlow
+		}
 	}
 
 	next.Status = false
@@ -412,6 +455,9 @@ func ReplaceTask(id int, next *file.Tunnel) error {
 }
 
 func tunnelServerPorts(t *file.Tunnel) ([]int, error) {
+	if t.Mode == file.ModeClientLink {
+		return nil, nil
+	}
 	if t.Ports == "" || (t.Mode != "tcp" && t.Mode != "udp") {
 		return []int{t.Port}, nil
 	}
@@ -438,8 +484,12 @@ func tunnelPortLabel(t *file.Tunnel) string {
 
 // DelTask delete task
 func DelTask(id int) error {
-	taskLifecycleMu.Lock()
+	lockTaskLifecycle(id)
 	defer taskLifecycleMu.Unlock()
+	return delTaskLocked(id)
+}
+
+func delTaskLocked(id int) error {
 	//if _, ok := RunList[id]; ok {
 	if _, ok := RunList.Load(id); ok {
 		if err := stopServerLocked(id); err != nil {
@@ -451,19 +501,33 @@ func DelTask(id int) error {
 
 // DelTunnelAndHostByClientId delete all host and tasks by client id
 func DelTunnelAndHostByClientId(clientId int, justDelNoStore bool) {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
+	delTunnelAndHostByClientIDLocked(clientId, justDelNoStore)
+}
+
+func delTunnelAndHostByClientIDLocked(clientId int, justDelNoStore bool) {
 	var ids []int
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
 		v := value.(*file.Tunnel)
 		if justDelNoStore && !v.NoStore {
 			return true
 		}
-		if v.Client.Id == clientId {
+		if v.Client.Id == clientId || (!justDelNoStore && v.Mode == file.ModeClientLink && v.TargetClientId == clientId) {
 			ids = append(ids, v.Id)
 		}
 		return true
 	})
 	for _, id := range ids {
-		_ = DelTask(id)
+		waitTaskEditLocked(id)
+		t, err := file.GetDb().GetTask(id)
+		if err != nil || (justDelNoStore && !t.NoStore) {
+			continue
+		}
+		if t.Client.Id != clientId && (justDelNoStore || t.Mode != file.ModeClientLink || t.TargetClientId != clientId) {
+			continue
+		}
+		_ = delTaskLocked(id)
 	}
 	ids = ids[:0]
 	file.GetDb().JsonDb.Hosts.Range(func(key, value interface{}) bool {
@@ -482,12 +546,35 @@ func DelTunnelAndHostByClientId(clientId int, justDelNoStore bool) {
 	}
 }
 
-// DelClientConnect close the client
-func DelClientConnect(clientId int) {
-	Bridge.DelClient(clientId)
+// DeleteClient removes a client and its tasks under the task lifecycle lock.
+func DeleteClient(clientId int) error {
+	taskLifecycleMu.Lock()
+	defer taskLifecycleMu.Unlock()
+	if err := file.GetDb().DelClient(clientId); err != nil {
+		return err
+	}
+	delTunnelAndHostByClientIDLocked(clientId, false)
+	DelClientConnect(clientId)
+	return nil
 }
 
-func dealClientData() {
+// DelClientConnect close the client
+func DelClientConnect(clientId int) {
+	if Bridge != nil {
+		Bridge.DelClient(clientId)
+	}
+}
+
+type endpointTraffic struct{ in, out int64 }
+
+func dealClientData() map[int]endpointTraffic {
+	// The dashboard includes each task once. Track the amounts already recorded
+	// in endpoint counters before adding residual traffic from deleted tasks.
+	accounted := make(map[int]endpointTraffic)
+	account := func(id int, in, out int64) {
+		total := accounted[id]
+		accounted[id] = endpointTraffic{total.in + in, total.out + out}
+	}
 	//logs.Info("dealClientData.........")
 	file.GetDb().JsonDb.Clients.Range(func(key, value interface{}) bool {
 		v := value.(*file.Client)
@@ -532,8 +619,12 @@ func dealClientData() {
 		if err != nil {
 			return true
 		}
-		c.InletFlow += h.Flow.InletFlow
-		c.ExportFlow += h.Flow.ExportFlow
+		h.Flow.RLock()
+		in, out := h.Flow.InletFlow, h.Flow.ExportFlow
+		h.Flow.RUnlock()
+		c.InletFlow += in
+		c.ExportFlow += out
+		account(c.Id, in+out, in+out)
 		return true
 	})
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
@@ -542,11 +633,20 @@ func dealClientData() {
 		if err != nil {
 			return true
 		}
-		c.InletFlow += t.Flow.InletFlow
-		c.ExportFlow += t.Flow.ExportFlow
+		t.Flow.RLock()
+		in, out := t.Flow.InletFlow, t.Flow.ExportFlow
+		t.Flow.RUnlock()
+		c.InletFlow += in
+		c.ExportFlow += out
+		if t.Mode == file.ModeClientLink {
+			account(c.Id, out, in)
+			account(t.TargetClientId, in, out)
+		} else {
+			account(c.Id, in+out, in+out)
+		}
 		return true
 	})
-	//return
+	return accounted
 }
 
 func flowSession(m time.Duration) {

@@ -1,6 +1,7 @@
 package rate
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 	"sync/atomic"
@@ -225,8 +226,25 @@ func (r *Rate) ReturnBucket(size int64) {
 }
 
 func (r *Rate) Get(size int64) {
+	r.get(size, nil)
+}
+
+// GetContext acquires the requested capacity or returns the context error and
+// refunds the reservation when the wait is canceled.
+func (r *Rate) GetContext(ctx context.Context, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !r.get(size, ctx.Done()) {
+		r.ReturnBucket(size)
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (r *Rate) get(size int64, cancelCh <-chan struct{}) bool {
 	if r == nil || size <= 0 || atomic.LoadInt32(&r.enabled) == 0 {
-		return
+		return true
 	}
 
 	atomic.AddInt64(&r.bytesAcc, size)
@@ -236,7 +254,7 @@ func (r *Rate) Get(size int64) {
 
 	rate := atomic.LoadInt64(&r.rate)
 	if rate <= 0 {
-		return
+		return true
 	}
 
 	stopCh := (<-chan struct{})(nil)
@@ -259,13 +277,13 @@ func (r *Rate) Get(size int64) {
 		if atomic.CompareAndSwapInt64(&r.tat, prev, next) {
 			wait := next - now
 			if wait > coalesceWaitNs {
-				sleepNs(wait, stopCh)
+				return sleepNs(wait, stopCh, cancelCh)
 			}
-			return
+			return true
 		}
 
 		if atomic.LoadInt32(&r.enabled) == 0 {
-			return
+			return true
 		}
 		now = r.nowNs()
 	}
@@ -281,21 +299,24 @@ func (r *Rate) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func sleepNs(waitNs int64, stopCh <-chan struct{}) {
+func sleepNs(waitNs int64, stopCh, cancelCh <-chan struct{}) bool {
 	if waitNs <= 0 {
-		return
+		return true
 	}
-	if waitNs <= shortWaitNs || stopCh == nil {
+	if cancelCh == nil && (waitNs <= shortWaitNs || stopCh == nil) {
 		time.Sleep(time.Duration(waitNs))
-		return
+		return true
 	}
 
 	t := getTimer(time.Duration(waitNs))
+	defer putTimer(t)
 	select {
 	case <-t.C:
 	case <-stopCh:
+	case <-cancelCh:
+		return false
 	}
-	putTimer(t)
+	return true
 }
 
 func (r *Rate) updateRateWithNow(now int64) {
@@ -330,7 +351,7 @@ func bytesToNsCeil(bytes, rate int64) int64 {
 		return maxI64
 	}
 	num := bytes * 1e9
-	return (num + rate - 1) / rate
+	return 1 + (num-1)/rate
 }
 
 func bytesPerSec(bytes, dtNs int64) int64 {

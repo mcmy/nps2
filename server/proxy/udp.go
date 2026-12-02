@@ -88,7 +88,7 @@ func (s *UdpModeServer) Serve() error {
 		}
 
 		// IP blacklist check
-		if s.Bridge.IsServer() && (IsGlobalBlackIp(addr.String()) || common.IsBlackIp(addr.String(), s.Task.Client.VerifyKey, s.Task.Client.BlackIpList)) {
+		if s.Bridge.IsServer() && IsIPBlacklisted(addr.String(), s.Task.Client) {
 			common.BufPoolUdp.Put(buf)
 			continue
 		}

@@ -456,8 +456,8 @@ func (d *bufDequeue) pushHead(val unsafe.Pointer) bool {
 			atomic.StoreUint32(&d.starving, 1)
 		}
 	}
-	// The head slot is free, so we own it.
-	*slot = val
+	// The head index reserves this slot. Publish its value for concurrent readers.
+	atomic.StorePointer(slot, val)
 	return true
 }
 

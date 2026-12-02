@@ -1,10 +1,6 @@
 package controllers
 
-import (
-	"strings"
-
-	"github.com/mcmy/nps2/lib/file"
-)
+import "github.com/mcmy/nps2/lib/file"
 
 type GlobalController struct {
 	BaseController
@@ -24,7 +20,7 @@ func (s *GlobalController) Index() {
 	if global == nil {
 		return
 	}
-	s.Data["globalBlackIpList"] = strings.Join(global.BlackIpList, "\r\n")
+	s.Data["globalBlackIpList"] = global.BlackIpList.Text("\r\n")
 }
 
 func (s *GlobalController) Save() {
@@ -40,8 +36,7 @@ func (s *GlobalController) Save() {
 		return
 	}
 
-	t := &file.Glob{BlackIpList: RemoveRepeatedElement(strings.Split(s.getEscapeString("globalBlackIpList"), "\r\n"))}
-	if err := file.GetDb().SaveGlobal(t); err != nil {
+	if err := file.GetDb().SaveGlobal(s.GetString("globalBlackIpList")); err != nil {
 		s.AjaxErr(err.Error())
 		return
 	}

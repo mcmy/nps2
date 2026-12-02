@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/base64"
 	"io"
 	"net"
@@ -12,26 +13,46 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/lib/logs"
+	"github.com/rs/zerolog"
 )
 
-func TestIn(t *testing.T) {
-	tests := []struct {
-		name   string
-		target string
-		list   []string
-		want   bool
-	}{
-		{name: "finds existing element", target: "b", list: []string{"c", "a", "b"}, want: true},
-		{name: "returns false for missing element", target: "d", list: []string{"c", "a", "b"}, want: false},
-		{name: "handles empty slice", target: "a", list: []string{}, want: false},
-	}
+type connWithRemoteAddr struct {
+	net.Conn
+	remote net.Addr
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := in(tt.target, tt.list); got != tt.want {
-				t.Fatalf("in(%q, %v) = %v, want %v", tt.target, tt.list, got, tt.want)
-			}
-		})
+func (c connWithRemoteAddr) RemoteAddr() net.Addr {
+	return c.remote
+}
+
+func TestClientIPBlacklistDenialOmitsVerifyKey(t *testing.T) {
+	var output bytes.Buffer
+	previous := logs.Logger
+	logs.Logger = zerolog.New(&output)
+	t.Cleanup(func() { logs.Logger = previous })
+
+	client := &file.Client{Id: 93, VerifyKey: "synthetic-blacklist-key"}
+	if err := client.BlackIpList.Set("192.0.2.0/24\n2001:db8::/32"); err != nil {
+		t.Fatal(err)
+	}
+	proxyConn, peer := net.Pipe()
+	defer proxyConn.Close()
+	defer peer.Close()
+	remote := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 2345}
+	server := &BaseServer{}
+	if err := server.DealClient(conn.NewConn(connWithRemoteAddr{proxyConn, remote}), client, "", nil, common.CONN_TCP, nil, nil, 0, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("blacklisted TCP connection should close, got %v", err)
+	}
+	if !IsIPBlacklisted("[2001:db8::1]:2345", client) || !IsIPBlacklisted("2001:db8::1", client) ||
+		IsIPBlacklisted("192.0.3.10:2345", client) {
+		t.Fatal("CIDR rules matched incorrect addresses")
+	}
+	if log := output.String(); !strings.Contains(log, "client=93 ip=192.0.2.10") || strings.Contains(log, client.VerifyKey) {
+		t.Fatalf("incorrect blacklist warning: %s", log)
 	}
 }
 

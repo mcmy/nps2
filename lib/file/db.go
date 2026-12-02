@@ -144,7 +144,9 @@ func (s *DbUtils) NewTask(t *Tunnel) (err error) {
 		t.Password = crypt.GetRandomString(16, t.Id)
 	}
 
-	t.Flow = new(Flow)
+	if t.Flow == nil {
+		t.Flow = new(Flow)
+	}
 
 	if t.Password != "" {
 		for {
@@ -226,9 +228,17 @@ func (s *DbUtils) UpdateTask(t *Tunnel) error {
 	return nil
 }
 
-func (s *DbUtils) SaveGlobal(t *Glob) error {
-	s.JsonDb.Global = t
-	s.JsonDb.StoreGlobalToJsonFile()
+func (s *DbUtils) SaveGlobal(blacklist string) error {
+	next := new(Glob)
+	if err := next.BlackIpList.Set(blacklist); err != nil {
+		return err
+	}
+	globalLock.Lock()
+	defer globalLock.Unlock()
+	if err := storeGlobalToFile(next, s.JsonDb.GlobalFilePath); err != nil {
+		return err
+	}
+	s.JsonDb.global.Store(next)
 	return nil
 }
 
@@ -399,6 +409,9 @@ func (s *DbUtils) DelClient(id int) error {
 }
 
 func (s *DbUtils) NewClient(c *Client) error {
+	if err := c.BlackIpList.validationError(); err != nil {
+		return err
+	}
 	var isNotSet bool
 	if c.WebUserName != "" && !s.VerifyUserName(c.WebUserName, c.Id) {
 		return errors.New("web login username duplicate, please reset")
@@ -460,6 +473,9 @@ func (s *DbUtils) VerifyUserName(username string, id int) (res bool) {
 }
 
 func (s *DbUtils) UpdateClient(t *Client) error {
+	if err := t.BlackIpList.validationError(); err != nil {
+		return err
+	}
 	if v, ok := s.JsonDb.Clients.Load(t.Id); ok {
 		c := v.(*Client)
 		Blake2bVkeyIndex.Remove(crypt.Blake2b(c.VerifyKey))
@@ -507,7 +523,7 @@ func (s *DbUtils) GetClient(id int) (c *Client, err error) {
 }
 
 func (s *DbUtils) GetGlobal() (c *Glob) {
-	return s.JsonDb.Global
+	return s.JsonDb.global.Load()
 }
 
 func (s *DbUtils) GetHostById(id int) (h *Host, err error) {

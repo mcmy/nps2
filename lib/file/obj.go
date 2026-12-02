@@ -79,7 +79,7 @@ type Client struct {
 	ConfigConnAllow bool       // allowed by config file
 	MaxTunnelNum    int
 	Version         string
-	BlackIpList     []string
+	BlackIpList     IPBlacklist
 	CreateTime      string
 	LastOnlineTime  string
 	sync.RWMutex
@@ -112,20 +112,22 @@ func (s *Client) CutConn() {
 }
 
 func (s *Client) GetConn() bool {
-	if s.NowConn < 0 {
-		s.NowConn = 0
+	for {
+		current := atomic.LoadInt32(&s.NowConn)
+		valid := max(current, 0)
+		if valid == 1<<31-1 || (s.MaxConn != 0 && int(valid) >= s.MaxConn) {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&s.NowConn, current, valid+1) {
+			return true
+		}
 	}
-	if s.MaxConn == 0 || int(s.NowConn) < s.MaxConn {
-		s.AddConn()
-		return true
-	}
-	return false
 }
 
 func (s *Client) HasTunnel(t *Tunnel) (tt *Tunnel, exist bool) {
 	GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
 		v := value.(*Tunnel)
-		if v.Client.Id == s.Id && ((v.Port == t.Port && t.Port != 0) || (v.Password == t.Password && t.Password != "")) {
+		if v.Mode != ModeClientLink && v.Client.Id == s.Id && ((v.Port == t.Port && t.Port != 0) || (v.Password == t.Password && t.Password != "")) {
 			exist = true
 			tt = v
 			return false
@@ -184,37 +186,43 @@ func (s *Client) EnsureWebPassword() {
 }
 
 type Tunnel struct {
-	Id           int
-	Port         int
-	ServerIp     string
-	Mode         string
-	Status       bool
-	RunStatus    bool
-	Client       *Client
-	Ports        string
-	Flow         *Flow
-	RateLimit    int        // per-direction rate limit (KB/s), 0 means unlimited
-	RateIn       *rate.Rate `json:"-"`
-	RateOut      *rate.Rate `json:"-"`
-	NowConn      int32
-	Password     string
-	Remark       string
-	TargetAddr   string
-	TargetType   string
-	DestAclMode  int              // 0=off, 1=whitelist, 2=blacklist
-	DestAclRules string           // raw rules text
-	DestAclSet   *common.ProxyACL `json:"-"`
-	NoStore      bool
-	IsHttp       bool
-	HttpProxy    bool
-	Socks5Proxy  bool
-	LocalPath    string
-	StripPre     string
-	ReadOnly     bool
-	Target       *Target
-	RangeParent  *Tunnel `json:"-"`
-	UserAuth     *MultiAccount
-	MultiAccount *MultiAccount
+	TargetClientId int    `json:",omitempty"`
+	TargetPort     int    `json:",omitempty"`
+	LinkProtocol   string `json:",omitempty"`
+	LinkCrypt      bool   `json:",omitempty"`
+	LinkRateLimit  int    `json:",omitempty"` // shared by all streams and both directions, KiB/s
+	Id             int
+	Port           int
+	ServerIp       string
+	Mode           string
+	Status         bool
+	LinkRouteCycle bool `json:",omitempty"`
+	RunStatus      bool
+	Client         *Client
+	Ports          string
+	Flow           *Flow
+	RateLimit      int        // per-direction rate limit (KB/s), 0 means unlimited
+	RateIn         *rate.Rate `json:"-"`
+	RateOut        *rate.Rate `json:"-"`
+	NowConn        int32
+	Password       string
+	Remark         string
+	TargetAddr     string
+	TargetType     string
+	DestAclMode    int              // 0=off, 1=whitelist, 2=blacklist
+	DestAclRules   string           // raw rules text
+	DestAclSet     *common.ProxyACL `json:"-"`
+	NoStore        bool
+	IsHttp         bool
+	HttpProxy      bool
+	Socks5Proxy    bool
+	LocalPath      string
+	StripPre       string
+	ReadOnly       bool
+	Target         *Target
+	RangeParent    *Tunnel `json:"-"`
+	UserAuth       *MultiAccount
+	MultiAccount   *MultiAccount
 	Health
 	sync.RWMutex
 }
@@ -228,6 +236,12 @@ func (s *Tunnel) Clone() *Tunnel {
 	}
 	s.RLock()
 	clone := &Tunnel{
+		TargetClientId: s.TargetClientId,
+		TargetPort:     s.TargetPort,
+		LinkProtocol:   s.LinkProtocol,
+		LinkCrypt:      s.LinkCrypt,
+		LinkRateLimit:  s.LinkRateLimit,
+
 		Id:           s.Id,
 		Port:         s.Port,
 		ServerIp:     s.ServerIp,
@@ -454,6 +468,12 @@ func NewTunnelByHost(host *Host, port int) *Tunnel {
 }
 
 func (s *Tunnel) Update(t *Tunnel) {
+	s.TargetClientId = t.TargetClientId
+	s.TargetPort = t.TargetPort
+	s.LinkProtocol = t.LinkProtocol
+	s.LinkCrypt = t.LinkCrypt
+	s.LinkRateLimit = t.LinkRateLimit
+
 	s.ServerIp = t.ServerIp
 	s.Port = t.Port
 	s.Ports = t.Ports
@@ -656,6 +676,6 @@ func (s *Target) GetRandomTarget() (string, error) {
 }
 
 type Glob struct {
-	BlackIpList []string
+	BlackIpList IPBlacklist
 	sync.RWMutex
 }

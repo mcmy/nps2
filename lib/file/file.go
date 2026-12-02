@@ -32,7 +32,7 @@ type JsonDb struct {
 	Hosts            sync.Map
 	HostsTmp         sync.Map
 	Clients          sync.Map
-	Global           *Glob
+	global           atomic.Pointer[Glob]
 	RunPath          string
 	ClientIncreaseId int32  //client increased id
 	TaskIncreaseId   int32  //task increased id
@@ -81,6 +81,9 @@ func (s *JsonDb) LoadClientFromJsonFile() {
 	Blake2bVkeyIndex.Clear()
 	loadSyncMapFromFile(s.ClientFilePath, Client{}, func(v interface{}) {
 		post := v.(*Client)
+		if err := post.BlackIpList.validationError(); err != nil {
+			logs.Warn("Client %d IP blacklist contains invalid entries: %v", post.Id, err)
+		}
 		if post.Id > 0 {
 			Blake2bVkeyIndex.Add(crypt.Blake2b(post.VerifyKey), post.Id)
 		}
@@ -128,7 +131,12 @@ func (s *JsonDb) LoadGlobalFromJsonFile() {
 		if json.Unmarshal([]byte(v), &post) != nil {
 			return
 		}
-		s.Global = post
+		if post != nil {
+			if err := post.BlackIpList.validationError(); err != nil {
+				logs.Warn("Global IP blacklist contains invalid entries: %v", err)
+			}
+		}
+		s.global.Store(post)
 	})
 }
 
@@ -169,8 +177,10 @@ var globalLock sync.Mutex
 
 func (s *JsonDb) StoreGlobalToJsonFile() {
 	globalLock.Lock()
-	storeGlobalToFile(s.Global, s.GlobalFilePath)
-	globalLock.Unlock()
+	defer globalLock.Unlock()
+	if err := storeGlobalToFile(s.global.Load(), s.GlobalFilePath); err != nil {
+		logs.Error("store global configuration: %v", err)
+	}
 }
 
 func (s *JsonDb) GetClientId() int32 {
@@ -399,26 +409,22 @@ func storeSyncMapToFile(m *sync.Map, filePath string) {
 	}
 }
 
-func storeGlobalToFile(m *Glob, filePath string) {
-	file, err := os.Create(filePath + ".tmp")
-	// first create a temporary file to store
+func storeGlobalToFile(m *Glob, filePath string) error {
+	tmpPath := filePath + ".tmp"
+	file, err := os.Create(tmpPath)
 	if err != nil {
-		panic(err)
+		return err
 	}
-
-	b, err := json.Marshal(m)
-	if err != nil {
-		panic(err)
+	defer os.Remove(tmpPath)
+	defer file.Close()
+	if err := json.NewEncoder(file).Encode(m); err != nil {
+		return err
 	}
-	_, err = file.Write(b)
-	if err != nil {
-		panic(err)
+	if err := file.Sync(); err != nil {
+		return err
 	}
-	_ = file.Sync()
-	_ = file.Close()
-	// must close file first, then rename it
-	err = os.Rename(filePath+".tmp", filePath)
-	if err != nil {
-		logs.Error("store to file err %v, data will lost", err)
+	if err := file.Close(); err != nil {
+		return err
 	}
+	return os.Rename(tmpPath, filePath)
 }

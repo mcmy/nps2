@@ -92,14 +92,14 @@ func (s *HttpServer) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// IP Black List
-	clientIP := common.GetIpByAddr(r.RemoteAddr)
-	if proxy.IsGlobalBlackIp(clientIP) || common.IsBlackIp(clientIP, host.Client.VerifyKey, host.Client.BlackIpList) {
-		//http.Error(w, "403 Forbidden", http.StatusForbidden)
-		logs.Warn("Blocked IP: %s", clientIP)
+	if proxy.IsIPBlacklisted(r.RemoteAddr, host.Client) {
 		if hj, ok := w.(http.Hijacker); ok {
-			c, _, _ := hj.Hijack()
-			_ = c.Close()
+			if c, _, err := hj.Hijack(); err == nil {
+				_ = c.Close()
+				return
+			}
 		}
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
 

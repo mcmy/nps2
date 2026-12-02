@@ -515,6 +515,9 @@ func NewConn(tp string, vkey string, server string, proxyUrl string, localIP str
 			buf = append(buf, ipPart...)
 			buf = append(buf, length)
 			buf = append(buf, tpBytes...)
+			if Ver > 6 {
+				buf = conn.AppendClientLinkCapability(buf, clientLinkNetworkID())
+			}
 			var err error
 			infoBuf, err = crypt.EncryptBytes(buf, vkey)
 			if err != nil {

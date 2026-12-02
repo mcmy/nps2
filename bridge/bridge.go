@@ -36,6 +36,8 @@ type Bridge struct {
 	ipVerify           bool
 	runList            *sync.Map //map[int]interface{}
 	disconnectTime     int
+	clientLinks        sync.Map // map[lease token]*clientLinkLease
+	clientLinkRouteMu  sync.Mutex
 }
 
 func NewTunnel(ipVerify bool, runList *sync.Map, disconnectTime int) *Bridge {

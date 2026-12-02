@@ -27,7 +27,7 @@ export default function Dashboard({ discovery, notify }: { discovery: Discovery;
       const legacy = response.data || response;
       const display = legacy.display || {};
       setData({
-        registration: { version: legacy.version, counts: { clients: legacy.clientCount, online_clients: legacy.clientOnlineCount, tunnels: Number(legacy.tcpC || 0) + Number(legacy.udpCount || 0) + Number(legacy.secretCount || 0) + Number(legacy.socks5Count || 0) + Number(legacy.p2pCount || 0) + Number(legacy.httpProxyCount || 0), hosts: legacy.hostCount } },
+        registration: { version: legacy.version, counts: { clients: legacy.clientCount, online_clients: legacy.clientOnlineCount, tunnels: Number(legacy.clientLinkCount || 0) + Number(legacy.tcpC || 0) + Number(legacy.udpCount || 0) + Number(legacy.secretCount || 0) + Number(legacy.socks5Count || 0) + Number(legacy.p2pCount || 0) + Number(legacy.httpProxyCount || 0), hosts: legacy.hostCount } },
         usage_snapshot: { summary: { total_in_bytes: legacy.inletFlowCount, total_out_bytes: legacy.exportFlowCount } },
         display: {
           ...display,
@@ -89,6 +89,7 @@ export default function Dashboard({ discovery, notify }: { discovery: Discovery;
   const modes = [
     ['TCP', runtime.tcpCount], ['UDP', runtime.udpCount], ['Secret', runtime.secretCount],
     ['Socks5', runtime.socks5Count], ['P2P', runtime.p2pCount], ['HTTP', runtime.httpProxyCount],
+    [t('客户端互联'), runtime.clientLinkCount],
   ].filter(([, value]) => Number(value || 0) > 0) as Array<[string, number]>;
   const modeTotal = modes.reduce((total, [, value]) => total + Number(value || 0), 0);
 

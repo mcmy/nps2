@@ -194,7 +194,7 @@ func GetDashboardData(force bool) map[string]interface{} {
 		data["clientCount"] = data["clientCount"].(int) - 1
 	}
 
-	dealClientData()
+	accounted := dealClientData()
 
 	c := 0
 	var in, out int64
@@ -203,11 +203,14 @@ func GetDashboardData(force bool) map[string]interface{} {
 		if v.IsConnect {
 			c++
 		}
-		clientIn := v.Flow.InletFlow - (v.InletFlow + v.ExportFlow)
+		known := accounted[v.Id]
+		v.Flow.RLock()
+		clientIn := v.Flow.InletFlow - known.in
+		clientOut := v.Flow.ExportFlow - known.out
+		v.Flow.RUnlock()
 		if clientIn < 0 {
 			clientIn = 0
 		}
-		clientOut := v.Flow.ExportFlow - (v.InletFlow + v.ExportFlow)
 		if clientOut < 0 {
 			clientOut = 0
 		}
@@ -219,10 +222,12 @@ func GetDashboardData(force bool) map[string]interface{} {
 	data["inletFlowCount"] = int(in)
 	data["exportFlowCount"] = int(out)
 
-	var tcpN, udpN, secretN, socks5N, p2pN, httpN int
+	var tcpN, udpN, secretN, socks5N, p2pN, httpN, clientLinkN int
 	file.GetDb().JsonDb.Tasks.Range(func(key, value interface{}) bool {
 		t := value.(*file.Tunnel)
 		switch t.Mode {
+		case file.ModeClientLink:
+			clientLinkN++
 		case "tcp":
 			tcpN++
 		case "socks5":
@@ -245,6 +250,7 @@ func GetDashboardData(force bool) map[string]interface{} {
 		}
 		return true
 	})
+	data["clientLinkCount"] = clientLinkN
 	data["tcpC"] = tcpN
 	data["udpCount"] = udpN
 	data["socks5Count"] = socks5N

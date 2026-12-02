@@ -108,7 +108,7 @@ loop:
 
 		case common.NEW_TASK:
 			t, err := c.GetTaskInfo()
-			if err != nil {
+			if err != nil || t.Mode == file.ModeClientLink || t.Target == nil {
 				fail = true
 				_ = c.WriteAddFail()
 				break loop

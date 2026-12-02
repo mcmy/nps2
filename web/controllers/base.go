@@ -40,6 +40,8 @@ func (s *BaseController) Prepare() {
 	if !isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
 		if s.GetSession("auth") != true {
 			s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
+			s.StopRun()
+			return
 		}
 	} else {
 		s.SetSession("isAdmin", true)
@@ -53,6 +55,10 @@ func (s *BaseController) Prepare() {
 		s.CheckUserAuth()
 	} else {
 		s.Data["isAdmin"] = true
+	}
+
+	if s.controllerName == "index" {
+		s.checkClientLinkMutation()
 	}
 
 	//s.Data["https_just_proxy"], _ = beego.AppConfig.Bool("https_just_proxy")
@@ -261,7 +267,7 @@ func (s *BaseController) CheckUserAuth() {
 				}
 			} else {
 				if v, ok := file.GetDb().JsonDb.Tasks.Load(id); ok {
-					if v.(*file.Tunnel).Client.Id == s.GetSession("clientId").(int) {
+					if v.(*file.Tunnel).Mode != file.ModeClientLink && v.(*file.Tunnel).Client.Id == s.GetSession("clientId").(int) {
 						belong = true
 					}
 				}

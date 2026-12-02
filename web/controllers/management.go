@@ -146,14 +146,13 @@ func (s *ManagementController) Global() {
 		global := file.GetDb().GetGlobal()
 		rules := ""
 		if global != nil {
-			rules = strings.Join(global.BlackIpList, "\n")
+			rules = global.BlackIpList.Text("\n")
 		}
 		s.Data["json"] = map[string]interface{}{"item": map[string]interface{}{"entry_acl_mode": 0, "entry_acl_rules": rules}}
 		s.ServeJSON()
 		return
 	}
-	rules := strings.TrimSpace(strings.ReplaceAll(s.GetString("entry_acl_rules"), "\r\n", "\n"))
-	if err := file.GetDb().SaveGlobal(&file.Glob{BlackIpList: RemoveRepeatedElement(strings.Split(rules, "\n"))}); err != nil {
+	if err := file.GetDb().SaveGlobal(s.GetString("entry_acl_rules")); err != nil {
 		s.Data["json"] = map[string]interface{}{"status": 0, "msg": err.Error()}
 		s.ServeJSON()
 		return

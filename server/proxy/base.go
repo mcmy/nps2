@@ -4,7 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"sort"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -101,19 +101,10 @@ func (s *BaseServer) CheckFlowAndConnNum(client *file.Client) error {
 	return nil
 }
 
-func in(target string, strArray []string) bool {
-	sort.Strings(strArray)
-	index := sort.SearchStrings(strArray, target)
-	if index < len(strArray) && strArray[index] == target {
-		return true
-	}
-	return false
-}
-
 func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 	rb []byte, tp string, f func(), flows []*file.Flow, proxyProtocol int, localProxy bool, task *file.Tunnel) error {
 
-	if IsGlobalBlackIp(c.RemoteAddr().String()) || common.IsBlackIp(c.RemoteAddr().String(), client.VerifyKey, client.BlackIpList) {
+	if IsIPBlacklisted(c.RemoteAddr().String(), client) {
 		_ = c.Close()
 		return nil
 	}
@@ -142,15 +133,23 @@ func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 	return nil
 }
 
-func IsGlobalBlackIp(ipPort string) bool {
-	global := file.GetDb().GetGlobal()
-	if global != nil {
-		ip := common.GetIpByAddr(ipPort)
-		if in(ip, global.BlackIpList) {
-			logs.Error("IP address [%s] is in the global blacklist", ip)
-			return true
+func IsIPBlacklisted(remote string, client *file.Client) bool {
+	ip, err := netip.ParseAddr(remote)
+	if err != nil {
+		endpoint, err := netip.ParseAddrPort(remote)
+		if err != nil {
+			return false
 		}
+		ip = endpoint.Addr()
 	}
 
+	if global := file.GetDb().GetGlobal(); global != nil && global.BlackIpList.Contains(ip) {
+		logs.Error("Global IP blacklist denied connection: ip=%s", ip)
+		return true
+	}
+	if client != nil && client.BlackIpList.Contains(ip) {
+		logs.Warn("Client IP blacklist denied connection: client=%d ip=%s", client.Id, ip)
+		return true
+	}
 	return false
 }

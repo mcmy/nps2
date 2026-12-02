@@ -2,7 +2,7 @@ package version
 
 import "fmt"
 
-const VERSION = "0.35.2"
+const VERSION = "0.36.0"
 const MinVer = 7
 
 var MinVersions = []string{

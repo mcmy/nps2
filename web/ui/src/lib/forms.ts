@@ -17,13 +17,17 @@ export interface FieldSpec {
   feature?: string;
   modes?: string[];
   step?: number;
+  min?: number;
+  max?: number;
+  defaultValue?: string | number | boolean;
 }
 
 export interface ResourceSpec {
   resource: 'clients' | 'tunnels' | 'hosts';
   singular: string;
   title: string;
-  description: string;
+  description?: string;
+  fixedMode?: 'clientlink';
   searchKeys: string[];
   columns: Array<{ key: string; label: string; kind?: string }>;
   fields: FieldSpec[];
@@ -39,6 +43,7 @@ export const tunnelModeOptions: SelectOption[] = [
   { value: 'secret', label: 'Secret 隧道' },
   { value: 'p2p', label: 'P2P 点对点' },
   { value: 'file', label: '文件服务器' },
+  { value: 'clientlink', label: '客户端互联' },
 ];
 
 export const tunnelModeDetails: Record<string, string> = {
@@ -48,6 +53,7 @@ export const tunnelModeDetails: Record<string, string> = {
   secret: '通过识别密钥访问客户端内网服务',
   p2p: '点对点建立连接，减少服务端转发',
   file: '把服务端端口映射到客户端本地目录',
+  clientlink: '将一个客户端的监听端口转发到另一个客户端',
 };
 
 const aclOptions: SelectOption[] = [
@@ -60,6 +66,26 @@ const flowLimitFields: FieldSpec[] = [
   { name: 'flow_limit_mb', label: '流量上限（MB）', type: 'number', tab: 'limits', feature: 'allow_flow_limit', help: '按 MB 计，与文件大小对应；0 表示不限制' },
   { name: 'expire_at', label: '到期时间', type: 'datetime-local', tab: 'limits', feature: 'allow_time_limit' },
   { name: 'reset_flow', label: '保存时重置流量', type: 'checkbox', tab: 'limits' },
+];
+
+export const clientLinkProtocolOptions: SelectOption[] = [
+  { value: 'tcp', label: 'TCP' },
+  { value: 'udp', label: 'UDP' },
+  { value: 'all', label: 'TCP / UDP' },
+];
+
+const clientLinkFields: FieldSpec[] = [
+  { name: 'client_id', label: '监听客户端', type: 'select', required: true, options: [] },
+  { name: 'remark', label: '备注' },
+  { name: 'mode', label: '模式', type: 'select', required: true, options: tunnelModeOptions },
+  { name: 'server_ip', label: '监听地址', placeholder: '127.0.0.1', defaultValue: '127.0.0.1' },
+  { name: 'port', label: '监听端口', type: 'number', required: true, min: 1, max: 65535 },
+  { name: 'target_client_id', label: '目标客户端', type: 'select', required: true, options: [], tab: 'routing' },
+  { name: 'target_port', label: '目标端口', type: 'number', defaultValue: '', placeholder: '留空使用监听端口', min: 1, max: 65535, tab: 'routing' },
+  { name: 'link_protocol', label: '协议', type: 'select', required: true, options: clientLinkProtocolOptions, defaultValue: 'all', tab: 'routing' },
+  ...flowLimitFields,
+  { name: 'link_rate_limit', label: '双向共享速率上限（KB/s）', type: 'number', min: 0, tab: 'limits', help: '0 表示不限制' },
+  { name: 'crypt', label: '启用加密', type: 'checkbox', tab: 'security' },
 ];
 
 const clientLimitFields: FieldSpec[] = [
@@ -166,13 +192,33 @@ export const resourceSpecs: Record<string, ResourceSpec> = {
   },
 };
 
+resourceSpecs.clientlinks = {
+  ...resourceSpecs.tunnels,
+  title: '客户端互联',
+  description: undefined,
+  fixedMode: 'clientlink',
+  fields: clientLinkFields,
+  columns: [
+    { key: 'id', label: 'ID', kind: 'id' }, { key: 'remark', label: '备注', kind: 'title' },
+    { key: 'client_id', label: '监听客户端', kind: 'client' }, { key: 'port', label: '监听地址', kind: 'listener' },
+    { key: 'target_client_id', label: '目标客户端', kind: 'id' }, { key: 'target_port', label: '目标端口', kind: 'number' },
+    { key: 'link_protocol', label: '协议', kind: 'linkProtocol' }, { key: 'run_status', label: '状态', kind: 'online' },
+  ],
+};
+
+export function resourceFields(spec: ResourceSpec, mode: string) {
+  const fields = spec.resource === 'tunnels' && mode === 'clientlink' ? clientLinkFields : spec.fields;
+  return spec.fixedMode ? fields.filter(field => field.name !== 'mode') : fields;
+}
+
 export function valueFor(item: AnyRecord | null, field: FieldSpec) {
   if (!item) {
+    if (field.defaultValue !== undefined) return field.defaultValue;
     if (field.name === 'status' || field.name === 'compress' || field.name === 'crypt' || field.name === 'config_conn_allow' || field.name === 'enable_http' || field.name === 'enable_socks5') return true;
     if (field.name === 'server_ip') return '0.0.0.0';
     if (field.name === 'scheme' || field.name === 'target_type') return 'all';
     if (field.name === 'mode') return 'tcp';
-    if (field.name === 'client_id') return '';
+    if (field.name === 'client_id' || field.name === 'target_client_id' || field.required) return '';
     return field.type === 'number' || field.type === 'select' ? 0 : '';
   }
   const config = item.config || item.cnf;
@@ -192,7 +238,7 @@ export function valueFor(item: AnyRecord | null, field: FieldSpec) {
   if (field.name === 'max_tunnel_num' && item.max_tunnel !== undefined) return item.max_tunnel;
   if (field.name === 'status' && typeof item.status === 'number') return item.status === 1;
   if (field.name === 'expire_at') return unixToLocal(item.expire_at);
-  return item[field.name] ?? (field.type === 'checkbox' ? false : '');
+  return item[field.name] ?? field.defaultValue ?? (field.type === 'checkbox' ? false : '');
 }
 
 function unixToLocal(value: number | string) {
@@ -207,13 +253,14 @@ function unixToLocal(value: number | string) {
   return new Date(date.getTime() - offset).toISOString().slice(0, 16);
 }
 
-export function formBody(form: HTMLFormElement, spec: ResourceSpec, editing: AnyRecord | null) {
+export function formBody(form: HTMLFormElement, fields: FieldSpec[], editing: AnyRecord | null) {
   const data = new FormData(form);
   const body: AnyRecord = {};
-  for (const field of spec.fields) {
+  for (const field of fields) {
     if (field.uiOnly) continue;
     if (field.createOnly && editing) continue;
     if (!form.elements.namedItem(field.name)) continue;
+    if (field.name === 'target_port' && !data.get(field.name)) continue;
     if (field.type === 'checkbox') body[field.name] = data.has(field.name);
     else if (field.type === 'number' || (field.type === 'select' && field.options?.every(option => typeof option.value === 'number'))) body[field.name] = Number(data.get(field.name) || 0);
     else if (field.type === 'datetime-local') {

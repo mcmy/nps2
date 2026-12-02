@@ -3,6 +3,8 @@ package bridge
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -69,6 +71,7 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 	}
 	clientVer := string(bytes.TrimRight(vs, "\x00"))
 	var id int
+	var linkSession *clientLinkSession
 
 	if ver == 0 {
 		// --- protocol 0.26.0 path ---
@@ -146,6 +149,8 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 			_ = c.Close()
 			return
 		}
+		clientLinkCapable := false
+		var clientLinkNetwork conn.ClientLinkNetworkID
 		if ver < 3 {
 			// --- protocol 0.27.0 - 0.28.0 path ---
 			client.LocalAddr = common.DecodeIP(infoDec).String()
@@ -174,6 +179,9 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 			client.LocalAddr = ip.String()
 			tp := string(infoDec[18 : 18+l])
 			client.Mode = fmt.Sprintf("%s,%s", tunnelType, tp)
+			if ver > 6 {
+				clientLinkNetwork, clientLinkCapable = conn.ParseClientLinkCapability(infoDec[18+l:])
+			}
 		}
 		randBuf, err := c.GetShortLenContent()
 		if err != nil {
@@ -187,12 +195,17 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 			_ = c.Close()
 			return
 		}
-		if ServerSecureMode && !bytes.Equal(hmacBuf, crypt.ComputeHMAC(client.VerifyKey, ts, minVerBytes, vs, infoBuf, randBuf)) {
+		// In non-secure mode a skewed clock must not disable ordinary tunnels.
+		// The new clientlink capability still requires a fresh hello.
+		if ts > now+rep.ttl || ts < now-rep.ttl {
+			clientLinkCapable = false
+		}
+		if (ServerSecureMode || clientLinkCapable) && !hmac.Equal(hmacBuf, crypt.ComputeHMAC(client.VerifyKey, ts, minVerBytes, vs, infoBuf, randBuf)) {
 			logs.Error("HMAC verification failed for %v", c.Conn.RemoteAddr())
 			_ = c.Close()
 			return
 		}
-		if ServerSecureMode && IsReplay(string(hmacBuf)) {
+		if (ServerSecureMode || clientLinkCapable) && IsReplay(string(hmacBuf)) {
 			logs.Error("Replay detected for client %v", c.Conn.RemoteAddr())
 			_ = c.Close()
 			return
@@ -218,11 +231,19 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 			}
 			if ver > 3 {
 				if ver > 5 {
-					err := c.WriteLenContent([]byte(crypt.GetUUID().String()))
+					serverUUID := crypt.GetUUID().String()
+					err := c.WriteLenContent([]byte(serverUUID))
 					if err != nil {
 						logs.Error("Failed to write UUID for %v: %v", c.Conn.RemoteAddr(), err)
 						_ = c.Close()
 						return
+					}
+					if clientLinkCapable && client.VerifyKey != "" {
+						linkSession = &clientLinkSession{
+							key:        conn.ClientLinkSessionKey(client.VerifyKey, serverUUID),
+							credential: sha256.Sum256([]byte(client.VerifyKey)),
+							network:    clientLinkNetwork,
+						}
 					}
 				}
 				// --- protocol 0.30.0+ path ---
@@ -246,12 +267,15 @@ func (s *Bridge) CliProcess(c *conn.Conn, tunnelType string) {
 		}
 		//c.SetReadDeadlineBySecond(5)
 	}
-	go s.typeDeal(c, id, ver, clientVer, tunnelType, true)
+	go s.typeDeal(c, id, ver, clientVer, tunnelType, true, linkSession)
 	//return
 }
 
-func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, first bool) {
+func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, first bool, linkSession *clientLinkSession) {
 	addr := c.RemoteAddr()
+	if !first && linkSession != nil {
+		c.SetReadDeadlineBySecond(bridgeHandshakeReadTimeout)
+	}
 	flag, err := c.ReadFlag()
 	if err != nil {
 		logs.Warn("Failed to read operation flag from %v: %v", addr, err)
@@ -286,11 +310,41 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 		uuid = crypt.GenerateUUID(uuid).String()
 	}
 	c.SetAlive()
+	if flag == common.WORK_CLIENT_LINK {
+		if first || linkSession == nil || linkSession.tunnel == nil || uuid != linkSession.uuid {
+			_ = c.Close()
+			return
+		}
+		s.handleClientLinkSource(c.Conn, id, linkSession)
+		return
+	}
+	if !first && linkSession != nil {
+		if mc, ok := c.Conn.(*mux.Conn); ok {
+			mc.SetPriority()
+		}
+	}
 	isPub := file.GetDb().IsPubClient(id)
 	switch flag {
 	case common.WORK_MAIN:
 		if isPub {
 			_ = c.Close()
+			return
+		}
+		if linkSession != nil && linkSession.tunnel != nil {
+			v, ok := s.Client.Load(id)
+			if !ok || uuid != linkSession.uuid {
+				_ = c.Close()
+				return
+			}
+			client := v.(*Client)
+			node, ok := client.GetNodeByUUID(uuid)
+			if !ok || !node.addClientLinkSignal(c, linkSession) {
+				_ = c.Close()
+				return
+			}
+			client.MarkConnectedNow()
+			go s.GetHealthFromClient(id, c, client, node)
+			logs.Info("ClientId %d connection succeeded, address:%v ", id, addr)
 			return
 		}
 		tcpConn, ok := c.Conn.(*net.TCPConn)
@@ -311,7 +365,10 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 			n, ok := client.GetNodeByUUID(uuid)
 			if ok {
 				node = n
-				node.AddSignal(c)
+				if !node.addClientLinkSignal(c, nil) {
+					_ = c.Close()
+					return
+				}
 			} else {
 				client.AddNode(node)
 			}
@@ -338,8 +395,12 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 			_ = c.Close()
 			return
 		}
+		if linkSession != nil {
+			linkSession.tunnel = anyConn
+			linkSession.uuid = uuid
+		}
 		node := NewNode(uuid, vs, ver)
-		node.AddTunnel(anyConn)
+		node.addSessionTunnel(anyConn, linkSession)
 		client := NewClient(id, node)
 		if v, loaded := s.Client.LoadOrStore(id, client); loaded {
 			client = v.(*Client)
@@ -348,7 +409,7 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 			n, ok := client.GetNodeByUUID(uuid)
 			if ok {
 				node = n
-				node.AddTunnel(anyConn)
+				node.addSessionTunnel(anyConn, linkSession)
 			} else {
 				client.AddNode(node)
 			}
@@ -359,17 +420,16 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 				defer func() {
 					logs.Trace("Tunnel connection closed, client %d, remote %v", id, addr)
 					_ = c.Close()
-					_ = node.Close()
+					node.closeIfTunnel(anyConn)
 					client.RemoveOfflineNodes(false)
 				}()
 				switch t := anyConn.(type) {
 				case *mux.Mux:
 					conn.Accept(t, func(c net.Conn) {
-						mc, ok := c.(*mux.Conn)
-						if ok {
+						if mc, ok := c.(*mux.Conn); ok && linkSession == nil {
 							mc.SetPriority()
 						}
-						go s.typeDeal(conn.NewConn(c), id, ver, vs, tunnelType, false)
+						go s.typeDeal(conn.NewConn(c), id, ver, vs, tunnelType, false, linkSession)
 					})
 					return
 				case *quic.Conn:
@@ -380,7 +440,7 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 							return
 						}
 						sc := conn.NewQuicStreamConn(stream, t)
-						go s.typeDeal(conn.NewConn(sc), id, ver, vs, tunnelType, false)
+						go s.typeDeal(conn.NewConn(sc), id, ver, vs, tunnelType, false, linkSession)
 					}
 				default:
 					logs.Error("Unknown tunnel type")
@@ -432,7 +492,7 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 					idle.Inc()
 					go s.typeDeal(conn.NewConn(nc).OnClose(func(*conn.Conn) {
 						idle.Dec()
-					}), id, ver, vs, tunnelType, false)
+					}), id, ver, vs, tunnelType, false, nil)
 				})
 				return
 			case *quic.Conn:
@@ -446,7 +506,7 @@ func (s *Bridge) typeDeal(c *conn.Conn, id, ver int, vs, tunnelType string, firs
 					idle.Inc()
 					go s.typeDeal(conn.NewConn(sc).OnClose(func(c *conn.Conn) {
 						idle.Dec()
-					}), id, ver, vs, tunnelType, false)
+					}), id, ver, vs, tunnelType, false, nil)
 				}
 			default:
 				logs.Error("Unknown tunnel type")

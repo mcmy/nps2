@@ -1,7 +1,8 @@
 import { Activity, ArrowDown, ArrowUp, Ban, ChevronDown, Copy, Edit3, Eye, Filter, Globe2 as GlobeIcon, MoreHorizontal, Network as NetworkIcon, Play, Plus, QrCode, RadioTower, RefreshCw, RotateCcw, Search, Square, Trash2, Unplug, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { flushSync } from 'react-dom';
 import { actionRequest, materialize, normalizeLegacyKeys, request, requestBlob } from '../lib/api';
-import { formBody, tunnelModeDetails, tunnelModeOptions, valueFor, type FieldSpec, type ResourceSpec, type SelectOption } from '../lib/forms';
+import { clientLinkProtocolOptions, formBody, resourceFields, tunnelModeDetails, tunnelModeOptions, valueFor, type FieldSpec, type ResourceSpec, type SelectOption } from '../lib/forms';
 import { useI18n } from '../lib/i18n';
 import type { ActionEntry, AnyRecord, Discovery, ResourceList } from '../lib/types';
 import { ConfirmDialog, Drawer } from './Overlay';
@@ -16,6 +17,7 @@ interface Props {
 const mutationNames: Record<string, Record<string, string>> = {
   clients: { create: '新建客户端', update: '编辑客户端' }, tunnels: { create: '新建隧道', update: '编辑隧道' },
   hosts: { create: '新建域名代理', update: '编辑域名代理' },
+  clientlink: { create: '新建客户端互联', update: '编辑客户端互联' },
 };
 
 export default function ResourcePage({ discovery, actions, spec, notify }: Props) {
@@ -37,7 +39,11 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
   const [sort, setSort] = useState(initialQuery.get('sort') || '');
   const [order, setOrder] = useState(initialQuery.get('order') || 'asc');
   const [clientFilter, setClientFilter] = useState(initialQuery.get('client_id') || '');
-  const [modeFilter, setModeFilter] = useState(initialQuery.get('mode') || '');
+  const [modeFilter, setModeFilter] = useState(() => {
+    const requestedMode = initialQuery.get('mode') || '';
+    return !discovery.session.is_admin && requestedMode === 'clientlink' ? '' : requestedMode;
+  });
+  const modeOptions = tunnelModeOptions.filter(option => discovery.session.is_admin || option.value !== 'clientlink');
 
   const has = useCallback((action: string) => actions.has(`${spec.resource}:${action}`), [actions, spec.resource]);
   const load = useCallback(async () => {
@@ -49,7 +55,8 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
       if (search.trim()) params.set('search', search.trim());
       if (sort) params.set('sort', sort);
       if (clientFilter && (spec.resource === 'tunnels' || spec.resource === 'hosts')) params.set('client_id', clientFilter);
-      if (modeFilter && spec.resource === 'tunnels') { params.set('mode', modeFilter); params.set('type', modeFilter); }
+      const mode = spec.fixedMode || modeFilter;
+      if (mode && spec.resource === 'tunnels') { params.set('mode', mode); params.set('type', mode); }
       const data = await request<ResourceList | AnyRecord[]>(`${entry.path}?${params}`, { method: entry.method });
       const list = Array.isArray(data) ? data : Array.isArray(data.items) ? data.items : Array.isArray((data as AnyRecord).rows) ? (data as AnyRecord).rows : [];
       setItems(list.map((item: AnyRecord) => adaptLegacyItem(spec.resource, normalizeLegacyKeys(item) as AnyRecord)));
@@ -57,7 +64,7 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
       setSelected(new Set());
     } catch (error) { notify((error as Error).message, 'error'); }
     finally { setLoading(false); }
-  }, [actions, clientFilter, modeFilter, notify, order, page, pageSize, search, sort, spec.resource]);
+  }, [actions, clientFilter, modeFilter, notify, order, page, pageSize, search, sort, spec.fixedMode, spec.resource]);
 
   useEffect(() => { const timer = window.setTimeout(() => void load(), search ? 250 : 0); return () => window.clearTimeout(timer); }, [load, search]);
   useEffect(() => { updateHashQuery({ page, limit: pageSize, sort, order, client_id: clientFilter, mode: modeFilter, search }); }, [clientFilter, modeFilter, order, page, pageSize, search, sort]);
@@ -153,15 +160,15 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
   const allFilteredSelected = filtered.length > 0 && filtered.every(item => selected.has(Number(item.id)));
 
   return <div className="page-enter resource-page">
-    <header className="page-header"><div><h1>{t(spec.title)}</h1><p>{t(spec.description)}</p></div><div className="page-actions">
+    <header className="page-header"><div><h1>{t(spec.title)}</h1>{spec.description && <p>{t(spec.description)}</p>}</div><div className="page-actions">
       <button className="icon-btn" onClick={() => void load()} aria-label={t('刷新')} title={t('刷新')}><RefreshCw /></button>
       {has('clear_all') && <button className="btn" disabled={!items.length} onClick={() => askBatch('clear', true)}><RotateCcw />{t('全部重置流量')}</button>}
       {has('ping') && <button className="btn" disabled={!filtered.some(item => resourceID(item) > 0) || busy} onClick={async () => { setBusy(true); try { for (const item of filtered) { const id = resourceID(item); if (id > 0) await actionRequest(actions, spec.resource, 'ping', { id }, { id }); } notify(t('延迟测试完成')); } catch (error) { notify((error as Error).message, 'error'); } finally { setBusy(false); } }}><Activity />{t('测试可见客户端')}</button>}
       {has('create') && <button className="btn primary" onClick={() => setEditor({ item: null })}><Plus />{t('新增')}</button>}
     </div></header>
     <div className="toolbar"><div className="search"><Search /><input value={search} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder={language === 'en' ? `Search ${t(spec.title).toLowerCase()}` : `搜索${spec.title}`} aria-label={language === 'en' ? `Search ${t(spec.title).toLowerCase()}` : `搜索${spec.title}`} /></div>
-      {(spec.resource === 'tunnels' || spec.resource === 'hosts') && <label className="toolbar-filter"><Filter size={14} /><input value={clientFilter} onChange={event => { setClientFilter(event.target.value); setPage(1); }} placeholder={t('客户端 ID')} aria-label={t('客户端 ID')} inputMode="numeric" /></label>}
-      {spec.resource === 'tunnels' && <select className="toolbar-select" value={modeFilter} onChange={event => { setModeFilter(event.target.value); setPage(1); }} aria-label={t('模式筛选')}><option value="">{t('全部模式')}</option>{tunnelModeOptions.map(option => <option key={option.value} value={option.value}>{t(option.label)}</option>)}</select>}
+      {(spec.resource === 'tunnels' || spec.resource === 'hosts') && <label className="toolbar-filter"><Filter size={14} /><input value={clientFilter} onChange={event => { setClientFilter(event.target.value); setPage(1); }} placeholder={t(spec.fixedMode ? '监听客户端 ID' : '客户端 ID')} aria-label={t(spec.fixedMode ? '监听客户端 ID' : '客户端 ID')} inputMode="numeric" /></label>}
+      {spec.resource === 'tunnels' && !spec.fixedMode && <select className="toolbar-select" value={modeFilter} onChange={event => { setModeFilter(event.target.value); setPage(1); }} aria-label={t('模式筛选')}><option value="">{t('全部模式')}</option>{modeOptions.map(option => <option key={option.value} value={option.value}>{t(option.label)}</option>)}</select>}
       <span className="toolbar-count">{loading ? t('载入中') : `${total} ${t('项')}`}</span></div>
     {canBatch && selectedItems.length > 0 && <div className="bulk-bar"><strong>{selectedItems.length} {t('项已选择')}</strong><div className="bulk-actions">
       {(has('status') || has('start') && has('stop')) && <><button className="btn" onClick={() => askBatch('start')}><Play />{t('启动')}</button><button className="btn" onClick={() => askBatch('stop')}><Square />{t('停止')}</button></>}
@@ -199,9 +206,11 @@ export default function ResourcePage({ discovery, actions, spec, notify }: Props
 function ResourceEditor({ discovery, actions, spec, item, creating = false, busy, notify, onClose, onSave }: { discovery: Discovery; actions: Map<string, ActionEntry>; spec: ResourceSpec; item: AnyRecord | null; creating?: boolean; busy: boolean; notify: (message: string, type?: 'success' | 'error') => void; onClose: () => void; onSave: (body: AnyRecord, item: AnyRecord | null) => void }) {
   const { language, t } = useI18n();
   const [tab, setTab] = useState(spec.tabs[0].key);
-  const [mode, setMode] = useState(String(item?.mode || valueFor(null, spec.fields.find(field => field.name === 'mode') || { name: 'mode', label: '' }) || ''));
+  const [mode, setMode] = useState(String(spec.fixedMode || item?.mode || (spec.resource === 'tunnels' ? 'tcp' : '')));
   const [createVerifyKey] = useState(() => spec.resource === 'clients' && !item ? generateVerifyKey() : '');
-  const [clientOptions, setClientOptions] = useState<SelectOption[]>([]);
+  const [clientOptions, setClientOptions] = useState<(SelectOption & { temporary?: boolean })[]>([]);
+  const [clientId, setClientId] = useState(String(item?.client_id ?? ''));
+  const [targetClientId, setTargetClientId] = useState(String(item?.target_client_id ?? ''));
   const [hostName, setHostName] = useState(String(item?.host || ''));
   const [certSuggestion, setCertSuggestion] = useState<AnyRecord | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
@@ -215,8 +224,8 @@ function ResourceEditor({ discovery, actions, spec, item, creating = false, busy
         if (!active) return;
         const clients = (Array.isArray(data) ? data : data.items || (data as AnyRecord).rows || [])
           .map(client => normalizeLegacyKeys(client) as AnyRecord);
-        const options = clients.map(client => ({ value: Number(client.id), label: client.remark ? `${client.id} · ${client.remark}` : String(client.id) }));
-        if (item?.client_id && !options.some(option => Number(option.value) === Number(item.client_id))) options.unshift({ value: Number(item.client_id), label: String(item.client_id) });
+        const options = clients.map(client => ({ temporary: !!client.no_store, value: Number(client.id), label: client.remark ? `${client.id} · ${client.remark}` : String(client.id) }));
+        if (item?.client_id && !options.some(option => Number(option.value) === Number(item.client_id))) options.unshift({ temporary: true, value: Number(item.client_id), label: String(item.client_id) });
         setClientOptions(options);
       })
       .catch(error => notify((error as Error).message, 'error'));
@@ -235,11 +244,52 @@ function ResourceEditor({ discovery, actions, spec, item, creating = false, busy
     return () => { active = false; window.clearTimeout(timer); };
   }, [actions, hostName, item?.id, spec.resource]);
   const editing = !!item && !creating;
-  const subtitle = editing ? language === 'en' ? `Resource #${item!.id} · ${t('修订')} ${item!.revision || 0}` : `资源 #${item!.id} · 修订 ${item!.revision || 0}` : t('填写配置后立即生效');
-  return <Drawer title={t(mutationNames[spec.resource][editing ? 'update' : 'create'])} subtitle={subtitle} onClose={onClose} footer={<><button className="btn" onClick={onClose}>{t('取消')}</button><button className="btn primary" disabled={busy} onClick={() => { const form = formRef.current; if (!form?.reportValidity()) return; try { onSave(formBody(form, spec, editing ? item : null), editing ? item : null); } catch (error) { notify((error as Error).message, 'error'); } }}>{t(busy ? '保存中…' : '保存')}</button></>}>
+  const isClientLink = mode === 'clientlink';
+  const sourceOptions = isClientLink ? clientOptions.filter(option => !option.temporary && Number(option.value) > 0) : clientOptions;
+  const targetOptions = sourceOptions.filter(option => String(option.value) !== clientId);
+  const modes = tunnelModeOptions.filter(option => discovery.session.is_admin || option.value !== 'clientlink');
+  const fields = resourceFields(spec, mode).filter(field => (!field.feature || discovery.features[field.feature] !== false) && (!field.editOnly || !!item) && (!field.modes || field.modes.includes(mode)));
+  const subtitle = isClientLink ? undefined : editing ? language === 'en' ? `Resource #${item!.id} · ${t('修订')} ${item!.revision || 0}` : `资源 #${item!.id} · 修订 ${item!.revision || 0}` : t('填写配置后立即生效');
+
+  function submit() {
+    const form = formRef.current;
+    if (!form) return;
+    const invalidField = form.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(':invalid');
+    if (invalidField) {
+      const invalidTab = invalidField.closest<HTMLElement>('[data-tab]')?.dataset.tab;
+      if (invalidTab && invalidTab !== tab) flushSync(() => setTab(invalidTab));
+      invalidField.reportValidity();
+      return;
+    }
+    try {
+      const body = formBody(form, fields, editing ? item : null);
+      if (spec.fixedMode) body.mode = spec.fixedMode;
+      onSave(body, editing ? item : null);
+    } catch (error) { notify((error as Error).message, 'error'); }
+  }
+
+  function renderField(field: FieldSpec) {
+    if (field.name === 'client_id') return <Field key={field.name} field={field} value={clientId} options={sourceOptions} onChange={value => {
+      setClientId(value);
+      if (value === targetClientId) setTargetClientId('');
+    }} />;
+    if (field.name === 'target_client_id') return <Field key={field.name} field={field} value={targetClientId} options={targetOptions} onChange={setTargetClientId} />;
+    if (field.name === 'mode') return <Field key={field.name} field={field} value={mode} options={modes} />;
+    const modeItem = isClientLink && item?.mode !== mode && field.name !== 'remark' ? null : item;
+    const value = field.name === 'verify_key' && createVerifyKey ? createVerifyKey
+      : isClientLink && creating && field.name === 'port' ? '' : valueFor(modeItem, field);
+    const key = isClientLink && field.name !== 'remark' ? `${field.name}-clientlink` : field.name;
+    return <Field key={key} field={field} value={value} />;
+  }
+
+  return <Drawer title={t(mutationNames[isClientLink ? 'clientlink' : spec.resource][editing ? 'update' : 'create'])} subtitle={subtitle} onClose={onClose} footer={<><button className="btn" onClick={onClose}>{t('取消')}</button><button className="btn primary" disabled={busy} onClick={submit}>{t(busy ? '保存中…' : '保存')}</button></>}>
     <div className="tabs">{spec.tabs.map(current => <button type="button" className={`tab ${tab === current.key ? 'active' : ''}`} key={current.key} onClick={() => setTab(current.key)}>{t(current.label)}</button>)}</div>
     {tab === 'tls' && certSuggestion?.source_host_id && <div className="suggestion-bar"><div><strong>{t('发现可复用证书')}</strong><span>{certSuggestion.source_host}</span></div>{certSuggestion.can_apply_to_form && <button type="button" className="btn" onClick={() => { const form = formRef.current; const cert = form?.elements.namedItem('cert_file') as HTMLTextAreaElement | null; const key = form?.elements.namedItem('key_file') as HTMLTextAreaElement | null; if (cert) cert.value = certSuggestion.cert_file || ''; if (key) key.value = certSuggestion.key_file || ''; notify(t('证书已填入表单')); }}><Copy />{t('应用')}</button>}</div>}
-    <form ref={formRef} className="resource-form" onSubmit={event => event.preventDefault()} onChange={event => { const target = event.target as HTMLInputElement | HTMLSelectElement; if (target.name === 'mode') setMode(target.value); if (target.name === 'host') setHostName(target.value); }}>{spec.tabs.map(current => <div className="tab-panel form-grid" key={current.key} hidden={tab !== current.key}>{spec.fields.filter(field => (field.tab || 'basic') === current.key && (!field.feature || discovery.features[field.feature] !== false) && (!field.editOnly || !!item) && (!field.modes || field.modes.includes(mode))).map(field => <Field key={`${field.name}-${field.name === 'client_id' ? clientOptions.length : 0}`} field={field} value={field.name === 'mode' ? mode : field.name === 'verify_key' && createVerifyKey ? createVerifyKey : valueFor(item, field)} options={field.name === 'client_id' ? clientOptions : undefined} />)}</div>)}</form>
+    <form ref={formRef} className="resource-form" noValidate onSubmit={event => { event.preventDefault(); if (!busy) submit(); }} onChange={event => { const target = event.target as HTMLInputElement | HTMLSelectElement; if (target.name === 'mode') setMode(target.value); if (target.name === 'host') setHostName(target.value); }}>
+      {spec.tabs.map(current => <div className="tab-panel form-grid" key={current.key} data-tab={current.key} hidden={tab !== current.key}>
+        {fields.filter(field => (field.tab || 'basic') === current.key).map(renderField)}
+      </div>)}
+    </form>
   </Drawer>;
 }
 
@@ -259,7 +309,7 @@ function ResourceDetailsDrawer({ discovery, actions, spec, item, notify, onMutat
     }
     return () => { active = false; };
   }, [actions, discovery.routes, item, spec.resource]);
-  const fields = spec.fields.filter(field => !field.uiOnly && !field.editOnly && field.name !== 'reset_flow' && (!field.feature || discovery.features[field.feature] !== false) && (!field.modes || field.modes.includes(String(current.mode || ''))));
+  const fields = resourceFields(spec, String(current.mode || '')).filter(field => !field.uiOnly && !field.editOnly && field.name !== 'reset_flow' && (!field.feature || discovery.features[field.feature] !== false) && (!field.modes || field.modes.includes(String(current.mode || ''))));
   const commands = connectionCommands(spec.resource, current, client, runtime);
   const controls = resourceControls(spec.resource, current).filter(control => actions.has(`${spec.resource}:${control.kind === 'clear' ? 'clear' : control.enabled ? 'stop' : 'start'}`));
   async function runControl(control: ResourceControl) {
@@ -274,11 +324,18 @@ function ResourceDetailsDrawer({ discovery, actions, spec, item, notify, onMutat
     } catch (error) { notify((error as Error).message, 'error'); }
     finally { setBusy(false); }
   }
-  return <Drawer title={t('配置详情')} subtitle={`${t(spec.title)} #${current.id} · ${t('修订')} ${current.revision || 0}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>{t('关闭')}</button>{onClone && <button className="btn primary" onClick={() => onClone(current)}><Copy />{t('复制为新资源')}</button>}</>}>
+  return <Drawer title={t('配置详情')} subtitle={current.mode === 'clientlink' ? undefined : `${t(spec.title)} #${current.id} · ${t('修订')} ${current.revision || 0}`} onClose={onClose} footer={<><button className="btn" onClick={onClose}>{t('关闭')}</button>{onClone && <button className="btn primary" onClick={() => onClone(current)}><Copy />{t('复制为新资源')}</button>}</>}>
     <div className="detail-sections">{controls.length > 0 && <section className="detail-section"><h3>{t('快捷控制')}</h3><div className="control-list">{controls.map(control => <button className="control-item" type="button" disabled={busy} key={control.mode} onClick={() => void runControl(control)}><span>{t(control.label)}</span>{control.kind === 'toggle' && <small className={`badge ${control.enabled ? 'ok' : 'off'}`}>{t(control.enabled ? '已启用' : '已停用')}</small>}{control.kind === 'clear' ? <RotateCcw /> : control.enabled ? <Square /> : <Play />}</button>)}</div></section>}{commands.length > 0 && <section className="detail-section"><h3>{t('连接命令')}</h3><div className="command-list">{commands.map(command => <details className="command-item" key={command.key}><summary><span className="command-label">{command.label}</span><code>{command.address || '-'}</code><ChevronDown className="command-toggle" size={14} /></summary><div className="command-body"><code>{command.value}</code><button className="icon-btn" type="button" title={t('复制')} aria-label={t('复制')} onClick={() => void copyValue(command.value, t, notify)}><Copy /></button></div></details>)}</div></section>}{runtimeFields(spec.resource, current).length > 0 && <section className="detail-section"><h3>{t('运行状态')}</h3><dl className="detail-grid">{runtimeFields(spec.resource, current).map(field => <DetailValue key={field.name} label={t(field.label)} value={field.value} t={t} notify={notify} />)}</dl></section>}{spec.tabs.map(tab => {
       const tabFields = fields.filter(field => (field.tab || 'basic') === tab.key);
       if (!tabFields.length) return null;
-      return <section className="detail-section" key={tab.key}><h3>{t(tab.label)}</h3><dl className="detail-grid">{tabFields.map(field => <DetailValue key={field.name} label={t(field.label)} value={valueFor(current, field)} present={fieldReturned(current, field)} t={t} notify={notify} />)}</dl></section>;
+      return <section className="detail-section" key={tab.key}><h3>{t(tab.label)}</h3><dl className="detail-grid">{tabFields.map(field => {
+        if (field.name === 'target_port') {
+          return <DetailValue key={field.name} label={t(field.label)} value={current.target_port ?? current.port} present t={t} notify={notify} />;
+        }
+        const value = field.name === 'link_protocol' ? clientLinkProtocolLabel(current.link_protocol)
+          : field.name === 'mode' && current.mode === 'clientlink' ? modeLabel(current.mode, t) : valueFor(current, field);
+        return <DetailValue key={field.name} label={t(field.label)} value={value} present={fieldReturned(current, field)} t={t} notify={notify} />;
+      })}</dl></section>;
     })}</div>
   </Drawer>;
 }
@@ -446,41 +503,55 @@ function formatDateTime(value: unknown, empty = '-', options?: Intl.DateTimeForm
   return date ? date.toLocaleString([], options) : empty;
 }
 
-function Field({ field, value, options }: { field: FieldSpec; value: any; options?: SelectOption[] }) {
+function Field({ field, value, options, onChange }: { field: FieldSpec; value: any; options?: SelectOption[]; onChange?: (value: string) => void }) {
   const { t } = useI18n();
   if (field.type === 'checkbox') return <div className={`field ${field.full ? 'full' : ''}`}><div className="check-field"><input id={`field-${field.name}`} name={field.name} type="checkbox" defaultChecked={!!value} /><label htmlFor={`field-${field.name}`}>{t(field.label)}</label></div>{field.help && <small>{t(field.help)}</small>}</div>;
-  const common = { name: field.name, id: `field-${field.name}`, defaultValue: value, required: field.required, placeholder: field.placeholder ? t(field.placeholder) : undefined };
-  if (field.name === 'mode') return <div className="field full mode-field"><label>{t(field.label)}</label><div className="mode-picker" role="radiogroup" aria-label={t(field.label)}>{tunnelModeOptions.map(option => {
+  const common = { name: field.name, id: `field-${field.name}`, required: field.required, placeholder: field.placeholder ? t(field.placeholder) : undefined };
+  const selectOptions = options || field.options;
+  if (field.name === 'mode') return <div className="field full mode-field"><label>{t(field.label)}</label><div className="mode-picker" role="radiogroup" aria-label={t(field.label)}>{selectOptions?.map(option => {
     const selected = String(value) === String(option.value);
+    const help = tunnelModeDetails[String(option.value)];
     return <label className={`mode-option ${selected ? 'selected' : ''}`} key={option.value}>
       <input name={field.name} type="radio" value={option.value} defaultChecked={selected} required={field.required} />
-      <span className="mode-option-copy"><strong>{t(option.label)}</strong><small>{t(tunnelModeDetails[String(option.value)])}</small></span>
+      <span className="mode-option-copy"><strong>{t(option.label)}</strong>{help && <small>{t(help)}</small>}</span>
     </label>;
   })}</div>{field.help && <small>{t(field.help)}</small>}</div>;
+  const selectValue = onChange ? { value: selectOptions?.some(option => String(option.value) === String(value)) ? value : '', onChange: (event: ChangeEvent<HTMLSelectElement>) => onChange(event.target.value) } : { defaultValue: value };
   return <div className={`field ${field.full ? 'full' : ''}`}><label htmlFor={common.id}>{t(field.label)}</label>
-    {field.type === 'textarea' ? <textarea {...common} rows={4} /> : field.type === 'select' ? <select {...common}>{field.name === 'client_id' && <option value="" disabled>{t('选择客户端')}</option>}{(options || field.options)?.map(option => <option value={option.value} key={option.value}>{t(option.label)}</option>)}</select> : <input {...common} type={field.type || 'text'} step={field.type === 'number' ? (field.step ?? 1) : undefined} />}
+    {field.type === 'textarea' ? <textarea {...common} defaultValue={value} rows={4} /> : field.type === 'select' ? <select {...common} {...selectValue}>{onChange && <option value="" disabled>{t('选择客户端')}</option>}{selectOptions?.map(option => <option value={option.value} key={option.value}>{t(option.label)}</option>)}</select> : <input {...common} defaultValue={value} type={field.type || 'text'} min={field.min} max={field.max} step={field.type === 'number' ? (field.step ?? 1) : undefined} />}
     {field.help && <small>{t(field.help)}</small>}
   </div>;
 }
 
 function isEnabled(item: AnyRecord, resource: string) {
   if (resource === 'hosts') return !item.is_close;
+  if (resource === 'tunnels' && item.mode === 'clientlink') return !!item.status;
   return item.run_status ?? item.status ?? item.is_connect;
 }
 
 function renderCell(item: AnyRecord, key: string, kind = '', t: (value: string) => string) {
-  const value = item[key];
+  const value = key === 'target_port' ? item.target_port ?? item.port : item[key];
   if (kind === 'title') return <div><div className="cell-title">{value || t('未命名')}</div>{item.id && key !== 'username' && <div className="cell-sub">#{item.id}</div>}</div>;
   if (kind === 'online' || kind === 'inverseOnline') {
     const enabled = kind === 'inverseOnline' ? !value : !!value;
-    return <span className={`badge ${enabled ? 'ok' : 'off'}`}>{t(enabled ? '正常' : '停用')}</span>;
+    return <span className={`badge ${enabled ? 'ok' : 'off'}`}>{t(enabled ? '正常' : item.mode === 'clientlink' && item.status ? (item.link_route_cycle ? '转发环路' : '等待连接') : '停用')}</span>;
   }
   if (kind === 'bytes') return <span className="mono">{formatBytes(Number(value || 0), key.includes('rate'))}{key.includes('rate') && '/s'}</span>;
   if (kind === 'time') return formatDateTime(value, t('无限制'), { dateStyle: 'short', timeStyle: 'short' });
   if (kind === 'client') return String(item.client?.remark || value || '-');
+  if (kind === 'listener') {
+    const address = item.server_ip || '127.0.0.1';
+    return <span className="mono">{address.includes(':') ? `[${address}]` : address}:{value}</span>;
+  }
+  if (kind === 'linkProtocol') return clientLinkProtocolLabel(value);
+  if (key === 'target' && item.mode === 'clientlink') return <span className="mono">#{item.target_client_id}:{item.target_port ?? item.port} · {clientLinkProtocolLabel(item.link_protocol)}</span>;
   if (kind === 'mono' || kind === 'id' || kind === 'number') return <span className="mono">{String(value ?? '-')}</span>;
   if (kind === 'mode') return <span className="badge mode-badge">{modeLabel(value, t)}</span>;
   return String(value ?? '-');
+}
+
+function clientLinkProtocolLabel(value: unknown) {
+  return clientLinkProtocolOptions.find(option => option.value === value)?.label || '-';
 }
 
 function modeLabel(value: unknown, t: (value: string) => string) {
@@ -505,6 +576,10 @@ function adaptLegacyItem(resource: string, item: AnyRecord) {
   if (resource === 'tunnels') {
     result.run_status = result.run_status ?? result.status;
     if (result.ports) result.port = result.ports;
+    if (result.mode === 'clientlink') {
+      result.crypt = !!result.link_crypt;
+      result.link_rate_limit ??= 0;
+    }
   }
   return result;
 }
@@ -563,5 +638,6 @@ function sortFieldForResource(resource: string, key: string) {
   const common: Record<string, string> = { id: 'Id', remark: 'Remark', client_id: 'Client.Id', target: 'Target.TargetStr', port: 'Port', mode: 'Mode', status: 'Status', is_connect: 'IsConnect', now_conn: 'NowConn', expire_at: 'ExpireAt', total_bytes: 'TotalFlow', service_total_bytes: 'TotalFlow', now_rate_total_bps: 'NowRate', service_now_rate_total_bps: 'NowRate', run_status: 'Status' };
   if (resource === 'clients') return ({ ...common, addr: 'Addr', version: 'Version', total_now_rate_total_bps: 'NowRate' } as Record<string, string>)[key] || 'Id';
   if (resource === 'hosts') return ({ ...common, host: 'Host', is_close: 'Status' } as Record<string, string>)[key] || 'Id';
+  if (resource === 'tunnels') return ({ ...common, run_status: 'RunStatus', target_client_id: 'TargetClientId', target_port: 'TargetPort', link_protocol: 'LinkProtocol' } as Record<string, string>)[key] || 'Id';
   return common[key] || 'Id';
 }

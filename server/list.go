@@ -6,9 +6,10 @@ import (
 
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/server/proxy"
 )
 
-func GetTunnel(start, length int, typeVal string, clientId int, search string, sortField string, order string) ([]*file.Tunnel, int) {
+func GetTunnel(start, length int, typeVal string, clientId int, search string, sortField string, order string, includeClientLinks bool) ([]*file.Tunnel, int) {
 	allList := make([]*file.Tunnel, 0) //store all Tunnel
 	list := make([]*file.Tunnel, 0)
 	originLength := length
@@ -23,8 +24,13 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 			// A zero client id means "all visible clients" for administrators.
 			// The migrated UI omits client_id for that view, so do not compare it
 			// against every tunnel's non-zero owner id.
-			if (typeVal != "" && v.Mode != typeVal) || (clientId != 0 && v.Client.Id != clientId) {
+			if (!includeClientLinks && v.Mode == file.ModeClientLink) || (typeVal != "" && v.Mode != typeVal) || (clientId != 0 && v.Client.Id != clientId) {
 				continue
+			}
+			if v.Mode == file.ModeClientLink {
+				v = ClientLinkSnapshot(v)
+			} else {
+				_, v.RunStatus = RunList.Load(v.Id)
 			}
 			allList = append(allList, v)
 		}
@@ -73,6 +79,22 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 		} else {
 			sort.SliceStable(allList, func(i, j int) bool { return allList[i].Port > allList[j].Port })
 		}
+
+	case "TargetClientId", "TargetPort", "LinkProtocol":
+		sort.SliceStable(allList, func(i, j int) bool {
+			a, b := allList[i], allList[j]
+			if order != "asc" {
+				a, b = b, a
+			}
+			switch sortField {
+			case "TargetClientId":
+				return a.TargetClientId < b.TargetClientId
+			case "TargetPort":
+				return a.ClientLinkTargetPort() < b.ClientLinkTargetPort()
+			default:
+				return a.LinkProtocol < b.LinkProtocol
+			}
+		})
 
 	case "Mode":
 		if order == "asc" {
@@ -208,6 +230,7 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 	// search + paging
 	for _, v := range allList {
 		if search != "" &&
+			!(v.Mode == file.ModeClientLink && (v.TargetClientId == searchInt || v.ClientLinkTargetPort() == searchInt || common.ContainsFold(v.ServerIp, search) || common.ContainsFold(v.LinkProtocol, search))) &&
 			v.Id != searchInt &&
 			v.Port != searchInt &&
 			!common.ContainsFold(v.Ports, search) &&
@@ -219,16 +242,8 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 
 		cnt++
 
-		if _, ok := Bridge.Client.Load(v.Client.Id); ok {
-			v.Client.IsConnect = true
-		} else {
-			v.Client.IsConnect = false
-		}
-
-		if _, ok := RunList.Load(v.Id); ok {
-			v.RunStatus = true
-		} else {
-			v.RunStatus = false
+		if Bridge != nil {
+			_, v.Client.IsConnect = Bridge.Client.Load(v.Client.Id)
 		}
 
 		if start--; start < 0 {
@@ -241,6 +256,17 @@ func GetTunnel(start, length int, typeVal string, clientId int, search string, s
 	}
 
 	return list, cnt
+}
+
+// ClientLinkSnapshot reports the NPC's current listener acknowledgment without
+// writing transient state back into the stored configuration.
+func ClientLinkSnapshot(t *file.Tunnel) *file.Tunnel {
+	row := t.Clone()
+	service, _ := RunList.Load(t.Id)
+	link, ok := service.(*proxy.ClientLinkServer)
+	row.RunStatus = ok && link.Running()
+	row.LinkRouteCycle = ok && link.RouteCycle()
+	return row
 }
 
 // GetHostList get client list

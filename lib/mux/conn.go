@@ -139,7 +139,7 @@ type window struct {
 	// wait   maxSize  useless  done
 	// wait zero means false, one means true
 	off       uint32
-	closeOp   bool
+	closeOp   atomic.Bool
 	closeOpCh chan struct{}
 	mux       *Mux
 }
@@ -175,8 +175,7 @@ func (Self *window) New() {
 }
 
 func (Self *window) CloseWindow() {
-	if !Self.closeOp {
-		Self.closeOp = true
+	if Self.closeOp.CompareAndSwap(false, true) {
 		Self.closeOpCh <- struct{}{}
 		Self.closeOpCh <- struct{}{}
 	}
@@ -288,7 +287,7 @@ func (Self *receiveWindow) calcSize() {
 }
 
 func (Self *receiveWindow) Write(buf []byte, l uint16, part bool, id int32) (err error) {
-	if Self.closeOp {
+	if Self.closeOp.Load() {
 		return errors.New("conn.receiveWindow: write on closed window")
 	}
 	element, err := newListElement(buf, l, part)
@@ -328,7 +327,7 @@ start:
 }
 
 func (Self *receiveWindow) Read(p []byte, id int32) (n int, err error) {
-	if Self.closeOp {
+	if Self.closeOp.Load() {
 		return 0, io.EOF // receive close signal, returns eof
 	}
 	Self.bw.StartRead()
@@ -345,7 +344,7 @@ copyData:
 		// on the first Read method invoked, Self.off and Self.element.l
 		// both zero value
 		listEle.Put(Self.element)
-		if Self.closeOp {
+		if Self.closeOp.Load() {
 			return 0, io.EOF
 		}
 		Self.element, err = Self.bufQueue.Pop()
@@ -496,7 +495,7 @@ func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) (closed bool) {
 			closed = true
 		}
 	}()
-	if Self.closeOp {
+	if Self.closeOp.Load() {
 		Self.safeCloseSetSizeCh()
 		return true
 	}
@@ -534,7 +533,7 @@ func (Self *sendWindow) SetSize(currentMaxSizeDone uint64) (closed bool) {
 }
 
 func (Self *sendWindow) allow() {
-	if Self.closeOp {
+	if Self.closeOp.Load() {
 		return
 	}
 	defer func() { _ = recover() }()
@@ -565,7 +564,7 @@ func (Self *sendWindow) sent(sentSize uint32) {
 func (Self *sendWindow) WriteTo() (p []byte, sendSize uint32, part bool, err error) {
 	// returns buf segments, return only one segments, need a loop outside
 	// until err = io.EOF
-	if Self.closeOp {
+	if Self.closeOp.Load() {
 		return nil, 0, false, errors.New("conn.writeWindow: window closed")
 	}
 	if Self.off >= uint32(len(Self.buf)) {
