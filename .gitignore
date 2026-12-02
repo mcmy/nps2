@@ -1,11 +1,13 @@
 .idea
-nps
-npc
+.openidea
+/nps
+/npc
 *.exe
 .vscode/
 *.tar.gz
 *.json
 *.tmp
+/build
 
 # The migrated management UI is source-controlled; dependencies remain ignored.
 !web/ui/
