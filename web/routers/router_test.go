@@ -26,13 +26,17 @@ import (
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/lib/websession"
+	"golang.org/x/net/html"
 )
 
 type managementMeta struct {
 	LoginNonce string            `json:"login_nonce"`
 	PublicKey  string            `json:"public_key"`
 	Routes     map[string]string `json:"routes"`
-	Session    struct {
+	App        struct {
+		Version string `json:"version"`
+	} `json:"app"`
+	Session struct {
 		Authenticated bool   `json:"authenticated"`
 		IsAdmin       bool   `json:"is_admin"`
 		Username      string `json:"username"`
@@ -143,6 +147,41 @@ func getSessionCookie(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie
 	return nil
 }
 
+func managementPageLinks(t *testing.T, home *httptest.ResponseRecorder) map[string]string {
+	t.Helper()
+	if home.Code != http.StatusOK {
+		t.Fatalf("management homepage returned %d", home.Code)
+	}
+	page, err := html.Parse(home.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := make(map[string]string)
+	for node := range page.Descendants() {
+		switch node.Data {
+		case "meta", "link", "astro-island":
+		default:
+			continue
+		}
+		attrs := make(map[string]string)
+		for _, attr := range node.Attr {
+			attrs[attr.Key] = attr.Val
+		}
+		switch node.Data {
+		case "meta":
+			if attrs["name"] == "nps-base-url" {
+				links["base"] = attrs["content"]
+			}
+		case "link":
+			links[attrs["rel"]] = attrs["href"]
+		case "astro-island":
+			links["component"] = attrs["component-url"]
+			links["renderer"] = attrs["renderer-url"]
+		}
+	}
+	return links
+}
+
 func TestManagementRoutes(t *testing.T) {
 	repo, err := filepath.Abs("../..")
 	if err != nil {
@@ -155,11 +194,22 @@ func TestManagementRoutes(t *testing.T) {
 	setConfig(t, "web_password", "password")
 	setConfig(t, "open_captcha", "true")
 
-	for _, base := range []string{"", "/nps", "/ops%20panel", "/ops/index.html"} {
+	for _, base := range []string{"", "/nps", "/ops%20panel", "/ops/index.html", "/static/app/ops", "/static/app/ops&copy%20panel", "/__NPS_BASE__"} {
 		t.Run(base+"/", func(t *testing.T) {
 			handler, manager := managementRouter(t, base, "memory")
-			metaResponse := managementRequest(handler, http.MethodGet, base+"/management/meta", nil, nil)
+			home := managementRequest(handler, http.MethodGet, base+"/", nil, nil)
+			links := managementPageLinks(t, home)
+			pageBase, ok := links["base"]
+			if !ok || pageBase != base {
+				t.Fatalf("homepage nps-base-url = %q, want %q (present: %t)", pageBase, base, ok)
+			}
+			// Use the same discovery URL construction as the browser.
+			discoveryURL := pageBase + "/management/meta"
+			metaResponse := managementRequest(handler, http.MethodGet, discoveryURL, nil, nil)
 			meta := getMeta(t, metaResponse)
+			if got := meta.Routes["meta"]; got != discoveryURL {
+				t.Errorf("discovery URL = %q, want %q", got, discoveryURL)
+			}
 			if got := meta.Routes["session"]; got != base+"/login/verify" {
 				t.Errorf("login URL = %q", got)
 			}
@@ -172,15 +222,24 @@ func TestManagementRoutes(t *testing.T) {
 				t.Fatal("management route did not save its login nonce in the session")
 			}
 
-			home := managementRequest(handler, http.MethodGet, base+"/", nil, cookie)
-			jsPath := base + "/static/app/assets/app.js"
-			if home.Code != http.StatusOK || !strings.Contains(home.Body.String(), `component-url="`+jsPath+`?v=`) ||
-				!strings.Contains(home.Body.String(), `name="nps-base-url" content="`+base+`"`) {
-				t.Errorf("homepage did not publish its configured URLs, status %d", home.Code)
-			}
-			js := managementRequest(handler, http.MethodGet, jsPath, nil, nil)
-			if js.Code != http.StatusOK || !strings.Contains(js.Header().Get("Content-Type"), "javascript") {
-				t.Errorf("static JavaScript returned %d, %q", js.Code, js.Header().Get("Content-Type"))
+			for _, asset := range []struct{ link, path, contentType string }{
+				{"stylesheet", "/static/app/assets/app.css", "text/css"},
+				{"component", "/static/app/assets/app.js", "javascript"},
+				{"renderer", "/static/app/assets/client.js", "javascript"},
+				{"icon", "/static/img/nps.svg", "image/svg+xml"},
+			} {
+				want := base + asset.path
+				if asset.link != "icon" {
+					want += "?v=" + meta.App.Version
+				}
+				if got := links[asset.link]; got != want {
+					t.Errorf("homepage %s URL = %q, want %q", asset.link, got, want)
+					continue
+				}
+				response := managementRequest(handler, http.MethodGet, links[asset.link], nil, nil)
+				if response.Code != http.StatusOK || !strings.Contains(response.Header().Get("Content-Type"), asset.contentType) {
+					t.Errorf("%s returned %d, %q", asset.link, response.Code, response.Header().Get("Content-Type"))
+				}
 			}
 			if !strings.HasPrefix(meta.Captcha.URL, base+"/captcha/") {
 				t.Fatalf("captcha URL = %q", meta.Captcha.URL)
