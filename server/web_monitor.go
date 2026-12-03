@@ -19,6 +19,7 @@ import (
 
 	"github.com/beego/beego/v2/core/admin"
 	beego "github.com/beego/beego/v2/server/web"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server/connection"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -108,7 +109,7 @@ func monitorConfig(w http.ResponseWriter, r *http.Request) {
 		monitorPage(w, "Configuration", fmt.Sprintf("AppName: %s\nRunMode: %s\nEnableAdmin: %t\nAdminAddr: %s\nAdminPort: %d\nWebIp: %s\nWebPort: %d",
 			cfg.AppName, cfg.RunMode, cfg.Listen.EnableAdmin, cfg.Listen.AdminAddr, cfg.Listen.AdminPort, connection.WebIp, connection.WebPort))
 	case "filter":
-		monitorPage(w, "Filters", beego.AppConfig.DefaultString("web_base_url", "")+"/captcha/*\tBeforeRouter\tCAPTCHA")
+		monitorPage(w, "Filters", webbase.Route+"/captcha/*\tBeforeRouter\tCAPTCHA")
 	default:
 		_, _ = fmt.Fprint(w, "command not support")
 	}

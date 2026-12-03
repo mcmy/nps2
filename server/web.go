@@ -23,6 +23,7 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server/connection"
 	"github.com/mcmy/nps2/server/proxy"
 	"github.com/mcmy/nps2/server/tool"
@@ -59,7 +60,7 @@ func initWebHandler() (http.Handler, error) {
 	beego.GlobalSessions = manager
 	go manager.GC()
 
-	baseURL := beego.AppConfig.DefaultString("web_base_url", "")
+	baseURL := webbase.Route
 	beego.SetStaticPath(baseURL+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
 	registerWebErrors()
 	if config.EnableGzip {

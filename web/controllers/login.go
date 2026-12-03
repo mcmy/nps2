@@ -15,6 +15,7 @@ import (
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -68,7 +69,7 @@ func InitLogin() {
 
 	// use beego cache system store the captcha data
 	store := cache.NewMemoryCache()
-	cpt = captcha.NewWithFilter(beego.AppConfig.DefaultString("web_base_url", "")+"/captcha/", store)
+	cpt = captcha.NewWithFilter(webbase.Route+"/captcha/", store)
 	cpt.ChallengeNums = 4
 	cpt.StdWidth = 100
 	cpt.StdHeight = 50
@@ -88,7 +89,7 @@ func startLoginRecordCleaner() {
 
 func (s *LoginController) Index() {
 	loginWithoutCredentials(&s.Controller)
-	s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/", http.StatusFound)
+	s.Redirect(webbase.URL+"/", http.StatusFound)
 }
 
 func (s *LoginController) Verify() {
@@ -344,7 +345,7 @@ func (s *LoginController) Register() {
 		s.SetSession("login_nonce", nonce)
 		s.Data["login_nonce"] = nonce
 		s.Data["public_key"], _ = crypt.GetRSAPublicKeyPEM()
-		s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+		s.Data["web_base_url"] = webbase.URL
 		s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 		s.Data["version"] = server.GetVersion()
 		s.Data["year"] = server.GetCurrentYear()
@@ -413,7 +414,7 @@ func (s *LoginController) Register() {
 
 func (s *LoginController) Out() {
 	s.SetSession("auth", false)
-	s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
+	s.Redirect(webbase.URL+"/login/index", 302)
 }
 
 // GetLoginBanList 获取当前所有封禁记录

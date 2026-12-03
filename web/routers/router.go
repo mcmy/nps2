@@ -4,10 +4,14 @@ import (
 	"net/http"
 
 	beego "github.com/beego/beego/v2/server/web"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/web/controllers"
 )
 
-func Init() {
+func Init() error {
+	if err := webbase.Configure(beego.AppConfig.DefaultString("web_base_url", "")); err != nil {
+		return err
+	}
 	// Beego captures the session setting when it registers each route.
 	beego.BConfig.WebConfig.Session.SessionOn = true
 	// Handle 404
@@ -15,7 +19,7 @@ func Init() {
 		rw.WriteHeader(http.StatusNotFound)
 	})
 	controllers.InitLogin()
-	webBaseUrl := beego.AppConfig.DefaultString("web_base_url", "")
+	webBaseUrl := webbase.Route
 	if len(webBaseUrl) > 0 {
 		ns := beego.NewNamespace(webBaseUrl,
 			beego.NSRouter("/security/keys", &controllers.PasskeyController{}, "post:Handle"),
@@ -40,4 +44,5 @@ func Init() {
 		beego.AutoRouter(&controllers.AuthController{})
 		beego.AutoRouter(&controllers.GlobalController{})
 	}
+	return nil
 }

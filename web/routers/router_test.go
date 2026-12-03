@@ -13,6 +13,7 @@ import (
 	beego "github.com/beego/beego/v2/server/web"
 	"github.com/beego/beego/v2/server/web/session"
 	"github.com/mcmy/nps2/lib/common"
+	"github.com/mcmy/nps2/lib/webbase"
 )
 
 type managementMeta struct {
@@ -45,9 +46,12 @@ func setConfig(t *testing.T, key, value string) {
 func managementRouter(t *testing.T, base, provider string) (http.Handler, *session.Manager) {
 	t.Helper()
 	previousApp, previousSession, previousCfg := beego.BeeApp, beego.GlobalSessions, beego.BConfig
-	previous404 := beego.ErrorMaps["404"]
+	previousURL, previous404 := webbase.URL, beego.ErrorMaps["404"]
 	t.Cleanup(func() {
 		beego.BeeApp, beego.GlobalSessions, beego.BConfig = previousApp, previousSession, previousCfg
+		if err := webbase.Configure(previousURL); err != nil {
+			t.Error(err)
+		}
 		if previous404 == nil {
 			delete(beego.ErrorMaps, "404")
 		} else {
@@ -71,8 +75,10 @@ func managementRouter(t *testing.T, base, provider string) (http.Handler, *sessi
 		t.Fatal(err)
 	}
 	beego.GlobalSessions = manager
-	Init()
-	beego.SetStaticPath(base+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
+	if err := Init(); err != nil {
+		t.Fatal(err)
+	}
+	beego.SetStaticPath(webbase.Route+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
 	beego.BeeApp.Handlers.Init()
 	var handler http.Handler = beego.BeeApp.Handlers
 	return handler, manager
@@ -123,7 +129,7 @@ func TestManagementRoutes(t *testing.T) {
 	setConfig(t, "web_password", "password")
 	setConfig(t, "open_captcha", "true")
 
-	for _, base := range []string{"", "/nps"} {
+	for _, base := range []string{"", "/nps", "/ops%20panel", "/ops/index.html"} {
 		t.Run(base+"/", func(t *testing.T) {
 			handler, manager := managementRouter(t, base, "memory")
 			metaResponse := managementRequest(handler, http.MethodGet, base+"/management/meta", nil, nil)
@@ -142,7 +148,8 @@ func TestManagementRoutes(t *testing.T) {
 
 			home := managementRequest(handler, http.MethodGet, base+"/", nil, cookie)
 			jsPath := base + "/static/app/assets/app.js"
-			if home.Code != http.StatusOK || !strings.Contains(home.Body.String(), `component-url="`+jsPath+`?v=`) {
+			if home.Code != http.StatusOK || !strings.Contains(home.Body.String(), `component-url="`+jsPath+`?v=`) ||
+				!strings.Contains(home.Body.String(), `name="nps-base-url" content="`+base+`"`) {
 				t.Errorf("homepage did not publish its configured URLs, status %d", home.Code)
 			}
 			js := managementRequest(handler, http.MethodGet, jsPath, nil, nil)

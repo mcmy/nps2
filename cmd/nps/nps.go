@@ -275,7 +275,9 @@ func (p *nps) Stop(_ service.Service) error {
 }
 
 func run() (*server.WebServer, error) {
-	routers.Init()
+	if err := routers.Init(); err != nil {
+		return nil, err
+	}
 	if beego.AppConfig.DefaultBool("secure_mode", false) {
 		bridge.ServerSecureMode = true
 	}
