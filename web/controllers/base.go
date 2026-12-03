@@ -5,6 +5,7 @@ import (
 	"html"
 	"html/template"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -39,7 +40,7 @@ func (s *BaseController) Prepare() {
 	timeNowUnix := common.TimeNow().Unix()
 	if !isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
 		if s.GetSession("auth") != true {
-			s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
+			s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/", http.StatusFound)
 			s.StopRun()
 			return
 		}
