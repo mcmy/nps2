@@ -3,6 +3,7 @@ package tool
 import (
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 
 	"github.com/mcmy/nps2/lib/conn"
@@ -32,11 +33,37 @@ func GetTunnelConn(id int, remote string) (net.Conn, error) {
 	return d.DialVirtual(remote)
 }
 
-var WebServerListener *conn.VirtualListener
+var webServerListener struct {
+	sync.RWMutex
+	listener *conn.VirtualListener
+}
+
+func RegisterWebServerListener(listener *conn.VirtualListener) bool {
+	webServerListener.Lock()
+	defer webServerListener.Unlock()
+	if webServerListener.listener != nil {
+		return false
+	}
+	webServerListener.listener = listener
+	return true
+}
+
+func UnregisterWebServerListener(listener *conn.VirtualListener) {
+	webServerListener.Lock()
+	defer webServerListener.Unlock()
+	if webServerListener.listener == listener {
+		webServerListener.listener = nil
+	}
+}
 
 func GetWebServerConn(remote string) (net.Conn, error) {
-	if WebServerListener == nil {
+	// Do not let a virtual dial enqueue a connection after the listener is
+	// unregistered and its queue is drained during shutdown.
+	webServerListener.RLock()
+	defer webServerListener.RUnlock()
+	listener := webServerListener.listener
+	if listener == nil {
 		return nil, errors.New("web server not set")
 	}
-	return WebServerListener.DialVirtual(remote)
+	return listener.DialVirtual(remote)
 }

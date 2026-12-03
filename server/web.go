@@ -1,14 +1,20 @@
 package server
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/textproto"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 
 	beego "github.com/beego/beego/v2/server/web"
 	beecontext "github.com/beego/beego/v2/server/web/context"
@@ -22,16 +28,32 @@ import (
 	"github.com/mcmy/nps2/server/tool"
 )
 
-// NPS owns the listeners, so initialize the Beego handler before serving them.
-var initWebHandler = sync.OnceValue(func() error {
-	config := beego.BConfig
-	if err := beego.AddViewPath(config.WebConfig.ViewsPath); err != nil {
-		return fmt.Errorf("initialize web templates: %w", err)
+var webHandlerState struct {
+	sync.Mutex
+	handler http.Handler
+}
+
+// NPS owns the listeners and initializes the Beego handler before serving them.
+func initWebHandler() (http.Handler, error) {
+	webHandlerState.Lock()
+	defer webHandlerState.Unlock()
+	if webHandlerState.handler != nil {
+		return webHandlerState.handler, nil
 	}
 
-	manager, err := newWebSessionManager(config)
+	config := beego.BConfig
+	if err := beego.AddViewPath(config.WebConfig.ViewsPath); err != nil {
+		return nil, fmt.Errorf("initialize web templates: %w", err)
+	}
+
+	sessionConfig, err := webSessionConfig(config, beego.AppConfig.DefaultString("sessionConfig", ""))
 	if err != nil {
-		return fmt.Errorf("initialize web sessions: %w", err)
+		return nil, fmt.Errorf("initialize web sessions: %w", err)
+	}
+	provider := config.WebConfig.Session.SessionProvider
+	manager, err := session.NewManager(provider, sessionConfig)
+	if err != nil {
+		return nil, fmt.Errorf("initialize web sessions (sessionprovider=%q): %w", provider, err)
 	}
 	config.WebConfig.Session.SessionOn = true
 	beego.GlobalSessions = manager
@@ -47,21 +69,15 @@ var initWebHandler = sync.OnceValue(func() error {
 			beego.AppConfig.DefaultStrings("includedMethods", []string{http.MethodGet}),
 		)
 	}
-	beego.BeeApp.Handlers.Init()
-	return nil
-})
+	handlers := beego.BeeApp.Handlers
+	handlers.Init()
+	webHandlerState.handler = handlers
+	return webHandlerState.handler, nil
+}
 
-func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
+func webSessionConfig(config *beego.Config, body string) (*session.ManagerConfig, error) {
 	s := config.WebConfig.Session
-	body := beego.AppConfig.DefaultString("sessionConfig", "")
-	if body != "" {
-		var conf session.ManagerConfig
-		if err := json.Unmarshal([]byte(body), &conf); err != nil {
-			return nil, err
-		}
-		return session.NewManager(s.SessionProvider, &conf)
-	}
-	return session.NewManager(s.SessionProvider, &session.ManagerConfig{
+	conf := session.ManagerConfig{
 		CookieName:              s.SessionName,
 		EnableSetCookie:         s.SessionAutoSetCookie,
 		Gclifetime:              s.SessionGCMaxLifetime,
@@ -75,7 +91,35 @@ func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
 		EnableSidInURLQuery:     s.SessionEnableSidInURLQuery,
 		CookieSameSite:          s.SessionCookieSameSite,
 		SessionIDPrefix:         s.SessionIDPrefix,
-	})
+	}
+	if body != "" {
+		override := &session.ManagerConfig{Gclifetime: s.SessionGCMaxLifetime}
+		if err := json.Unmarshal([]byte(body), &override); err != nil {
+			return nil, fmt.Errorf("sessionConfig: %w", err)
+		}
+		if override == nil {
+			return nil, errors.New("sessionConfig must be a JSON object")
+		}
+		conf = *override
+	}
+	if conf.Gclifetime <= 0 || conf.Gclifetime > math.MaxInt64/int64(time.Second) {
+		return nil, fmt.Errorf("invalid session GC lifetime %d", conf.Gclifetime)
+	}
+	if conf.SessionIDLength < 0 {
+		return nil, fmt.Errorf("invalid session ID length %d", conf.SessionIDLength)
+	}
+	if conf.EnableSetCookie {
+		if err := (&http.Cookie{Name: conf.CookieName}).Valid(); err != nil {
+			return nil, fmt.Errorf("session cookie name: %w", err)
+		}
+	}
+	if conf.EnableSidInHTTPHeader {
+		name := conf.SessionNameInHTTPHeader
+		if name == "" || name != textproto.CanonicalMIMEHeaderKey(name) {
+			return nil, fmt.Errorf("invalid session HTTP header name %q", name)
+		}
+	}
+	return &conf, nil
 }
 
 func registerWebErrors() {
@@ -96,61 +140,163 @@ func registerWebErrors() {
 
 type WebServer struct {
 	proxy.BaseServer
-	tcpListener net.Listener
+	mu        sync.Mutex
+	endpoints []webEndpoint
+	virtual   *conn.VirtualListener
+	serving   bool
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+type webEndpoint struct {
+	name     string
+	listener net.Listener
+	handler  *http.Server
+}
+
+func (s *WebServer) Prepare() (err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	if s.virtual != nil {
+		return nil
+	}
+
+	var tlsConfig *tls.Config
+	if connection.WebPort != 0 && beego.AppConfig.DefaultBool("web_open_ssl", false) {
+		cert, err := tls.LoadX509KeyPair(beego.AppConfig.DefaultString("web_cert_file", ""), beego.AppConfig.DefaultString("web_key_file", ""))
+		if err != nil {
+			return fmt.Errorf("web TLS certificate (web_cert_file and web_key_file): %w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+	}
+	handler, err := initWebHandler()
+	if err != nil {
+		return err
+	}
+
+	var endpoints []webEndpoint
+	defer func() {
+		if err != nil {
+			for _, endpoint := range endpoints {
+				_ = endpoint.listener.Close()
+			}
+		}
+	}()
+	if connection.WebPort != 0 {
+		listener, err := connection.GetWebManagerListener()
+		if err != nil {
+			return fmt.Errorf("web listener: %w", err)
+		}
+		endpoints = append(endpoints, webEndpoint{
+			name:     "web",
+			listener: listener,
+			handler:  &http.Server{Handler: handler, TLSConfig: tlsConfig},
+		})
+	}
+	virtual := conn.NewVirtualListener(&net.TCPAddr{IP: net.ParseIP(connection.WebIp), Port: connection.WebPort})
+	endpoints = append(endpoints, webEndpoint{
+		name:     "virtual web",
+		listener: virtual,
+		handler:  &http.Server{Handler: handler},
+	})
+	if !tool.RegisterWebServerListener(virtual) {
+		return errors.New("virtual web listener already active")
+	}
+	s.virtual = virtual
+	s.endpoints = endpoints
+	return nil
 }
 
 func (s *WebServer) Start() error {
-	if err := initWebHandler(); err != nil {
+	if err := s.Prepare(); err != nil {
 		return err
 	}
-	handler := beego.BeeApp.Handlers
-	ip := connection.WebIp
-	p := connection.WebPort
+	return s.Serve()
+}
 
-	if tool.WebServerListener != nil {
-		_ = tool.WebServerListener.Close()
+func (s *WebServer) Serve() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
 	}
-	lAddr := &net.TCPAddr{IP: net.ParseIP(ip), Port: p}
-	virtualListener := conn.NewVirtualListener(lAddr)
-	tool.WebServerListener = virtualListener
+	if s.virtual == nil || s.serving {
+		s.mu.Unlock()
+		return errors.New("web service is not prepared or is already serving")
+	}
+	s.serving = true
+	endpoints := s.endpoints
+	s.mu.Unlock()
 
-	errCh := make(chan error, 2)
-
-	go func() {
-		errCh <- http.Serve(virtualListener, handler)
-	}()
-
-	if p > 0 {
-		if l, err := connection.GetWebManagerListener(); err == nil {
-			s.tcpListener = l
-			go func() {
-				if beego.AppConfig.DefaultString("web_open_ssl", "") == "true" {
-					keyPath := beego.AppConfig.DefaultString("web_key_file", "")
-					certPath := beego.AppConfig.DefaultString("web_cert_file", "")
-					errCh <- http.ServeTLS(l, handler, certPath, keyPath)
-				} else {
-					errCh <- http.Serve(l, handler)
-				}
-			}()
-		} else {
-			logs.Error("%v", err)
-		}
-	} else {
-		logs.Info("web_port=0: only virtual listener is active (plain HTTP)")
+	if connection.WebPort == 0 {
+		logs.Info("web_port=0: management HTTP is available through the virtual listener")
+	}
+	type outcome struct {
+		name string
+		err  error
+	}
+	errCh := make(chan outcome, len(endpoints))
+	for _, endpoint := range endpoints {
+		go func() {
+			var err error
+			if endpoint.handler.TLSConfig != nil {
+				err = endpoint.handler.ServeTLS(endpoint.listener, "", "")
+			} else {
+				err = endpoint.handler.Serve(endpoint.listener)
+			}
+			errCh <- outcome{endpoint.name, err}
+		}()
 	}
 
-	return <-errCh
+	result := <-errCh
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	_ = s.Close()
+	for range len(endpoints) - 1 {
+		<-errCh
+	}
+	if closed {
+		return nil
+	}
+	return fmt.Errorf("%s listener stopped: %w", result.name, result.err)
 }
 
 func (s *WebServer) Close() error {
-	if s.tcpListener != nil {
-		_ = s.tcpListener.Close()
-	}
-	if tool.WebServerListener != nil {
-		_ = tool.WebServerListener.Close()
-		tool.WebServerListener = nil
-	}
-	return nil
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		endpoints := s.endpoints
+		if s.virtual != nil {
+			tool.UnregisterWebServerListener(s.virtual)
+		}
+		s.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		errCh := make(chan error, len(endpoints))
+		for _, endpoint := range endpoints {
+			// The listener may still be waiting for its Serve goroutine to start.
+			_ = endpoint.listener.Close()
+			go func() {
+				err := endpoint.handler.Shutdown(ctx)
+				if err != nil && !errors.Is(err, net.ErrClosed) {
+					_ = endpoint.handler.Close()
+					errCh <- fmt.Errorf("stop %s listener: %w", endpoint.name, err)
+					return
+				}
+				errCh <- nil
+			}()
+		}
+		for range endpoints {
+			s.closeErr = errors.Join(s.closeErr, <-errCh)
+		}
+	})
+	return s.closeErr
 }
 
 func NewWebServer(bridge *bridge.Bridge) *WebServer {

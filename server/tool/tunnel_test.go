@@ -95,10 +95,6 @@ func TestGetTunnelConnPropagatesDialError(t *testing.T) {
 }
 
 func TestGetWebServerConnWhenListenerNotSet(t *testing.T) {
-	orig := WebServerListener
-	WebServerListener = nil
-	t.Cleanup(func() { WebServerListener = orig })
-
 	_, err := GetWebServerConn("127.0.0.1:8080")
 	if err == nil || !strings.Contains(err.Error(), "web server not set") {
 		t.Fatalf("GetWebServerConn() err=%v, want web server not set", err)
@@ -106,12 +102,13 @@ func TestGetWebServerConnWhenListenerNotSet(t *testing.T) {
 }
 
 func TestGetWebServerConnDialSuccess(t *testing.T) {
-	orig := WebServerListener
 	l := conn.NewVirtualListener(conn.LocalTCPAddr)
-	WebServerListener = l
+	if !RegisterWebServerListener(l) {
+		t.Fatal("RegisterWebServerListener() rejected the listener")
+	}
 	t.Cleanup(func() {
+		UnregisterWebServerListener(l)
 		_ = l.Close()
-		WebServerListener = orig
 	})
 
 	c, err := GetWebServerConn("127.0.0.1:8080")
