@@ -21,6 +21,7 @@ type packet struct {
 }
 
 type entry struct {
+	queueMu     sync.Mutex // synchronize enqueue with cancellation and drain
 	ch          chan packet
 	conn        net.Conn
 	ctx         context.Context
@@ -105,10 +106,6 @@ func (s *UdpModeServer) Serve() error {
 		if !ingress.AllowPacket(n) {
 			continue
 		}
-		var expires time.Time
-		if ingress != nil {
-			expires = time.Now().Add(200 * time.Millisecond)
-		}
 		key := addr.String()
 		v, loaded := s.entries.Load(key)
 		if !loaded {
@@ -119,12 +116,25 @@ func (s *UdpModeServer) Serve() error {
 				ctx:    ctx,
 				cancel: cancel,
 			}
+			// The first admitted packet waits for link setup in the same FIFO.
+			ent.enqueue(buf[:n], time.Time{}, queueBytes)
+			s.lifecycleMu.Lock()
+			if s.closed {
+				s.lifecycleMu.Unlock()
+				ent.cancel()
+				ent.drain()
+				return nil
+			}
 			s.entries.Store(key, ent)
+			s.lifecycleMu.Unlock()
 			go s.clientWorker(addr, ent)
-			v = ent
+			continue
 		}
 		ent := v.(*entry)
-
+		var expires time.Time
+		if ingress != nil {
+			expires = time.Now().Add(200 * time.Millisecond)
+		}
 		ent.enqueue(buf[:n], expires, queueBytes)
 	}
 
@@ -133,6 +143,8 @@ func (s *UdpModeServer) Serve() error {
 
 // Serve is the sole producer. Charge the retained buffer capacity until dequeue.
 func (ent *entry) enqueue(data []byte, expires time.Time, budget int64) {
+	ent.queueMu.Lock()
+	defer ent.queueMu.Unlock()
 	size := max(len(data), common.PoolSizeUdp)
 	if ent.ctx.Err() != nil || len(ent.ch) == cap(ent.ch) || ent.queuedBytes.Load()+int64(size) > budget {
 		return
@@ -148,6 +160,20 @@ func (ent *entry) enqueue(data []byte, expires time.Time, budget int64) {
 	ent.ch <- packet{buf: buf, expires: expires}
 }
 
+func (ent *entry) drain() {
+	ent.queueMu.Lock()
+	defer ent.queueMu.Unlock()
+	for {
+		select {
+		case pkt := <-ent.ch:
+			ent.queuedBytes.Add(-int64(cap(pkt.buf)))
+			common.BufPoolUdp.Put(pkt.buf)
+		default:
+			return
+		}
+	}
+}
+
 func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 	key := addr.String()
 	defer func() {
@@ -156,14 +182,7 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 		if ent.conn != nil {
 			_ = ent.conn.Close()
 		}
-		for {
-			select {
-			case pkt := <-ent.ch:
-				common.BufPoolUdp.Put(pkt.buf)
-			default:
-				return
-			}
-		}
+		ent.drain()
 	}()
 
 	if s.Bridge.IsServer() {
@@ -238,6 +257,10 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 				return
 			}
 			ent.queuedBytes.Add(-int64(cap(pkt.buf)))
+			if ent.ctx.Err() != nil {
+				common.BufPoolUdp.Put(pkt.buf)
+				return
+			}
 			if !pkt.expires.IsZero() && time.Now().After(pkt.expires) {
 				common.BufPoolUdp.Put(pkt.buf)
 				continue
@@ -275,6 +298,7 @@ func (s *UdpModeServer) Close() error {
 	s.entries.Range(func(key, value interface{}) bool {
 		ent := value.(*entry)
 		ent.cancel()
+		ent.drain()
 		return true
 	})
 	return nil

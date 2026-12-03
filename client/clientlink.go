@@ -202,26 +202,22 @@ type clientLinkPacket struct {
 type clientLinkUDPSession struct {
 	source  netip.AddrPort
 	packets chan clientLinkPacket
-	limited bool
 	mu      sync.Mutex
 	closed  bool
 }
 
-func (s *clientLinkUDPSession) enqueue(packet []byte, queued *atomic.Int64) {
+func (s *clientLinkUDPSession) enqueue(packet []byte, queued *atomic.Int64, expires time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || len(s.packets) >= cap(s.packets) {
-		return
+		return false
 	}
 	if queued.Add(int64(len(packet))) > clientLinkUDPQueuedBytes {
 		queued.Add(-int64(len(packet)))
-		return
+		return false
 	}
-	p := clientLinkPacket{data: append([]byte(nil), packet...)}
-	if s.limited {
-		p.expires = time.Now().Add(200 * time.Millisecond)
-	}
-	s.packets <- p
+	s.packets <- clientLinkPacket{data: append([]byte(nil), packet...), expires: expires}
+	return true
 }
 
 func (s *clientLinkUDPSession) close(queued *atomic.Int64) {
@@ -259,9 +255,12 @@ func (s *TRPClient) serveClientLinkUDP(ctx context.Context, socket *net.UDPConn,
 			default:
 				continue
 			}
-			session := &clientLinkUDPSession{source: source, limited: ingress != nil, packets: make(chan clientLinkPacket, clientLinkUDPQueue)}
+			session := &clientLinkUDPSession{source: source, packets: make(chan clientLinkPacket, clientLinkUDPQueue)}
+			if !session.enqueue(buffer[:n], &queued, time.Time{}) {
+				<-active
+				continue
+			}
 			sessions.Store(source, session)
-			value = session
 			go func() {
 				defer func() {
 					sessions.Delete(source)
@@ -270,8 +269,13 @@ func (s *TRPClient) serveClientLinkUDP(ctx context.Context, socket *net.UDPConn,
 				}()
 				s.forwardClientLinkUDP(ctx, socket, request, session, &queued)
 			}()
+			continue
 		}
-		value.(*clientLinkUDPSession).enqueue(buffer[:n], &queued)
+		var expires time.Time
+		if ingress != nil {
+			expires = time.Now().Add(200 * time.Millisecond)
+		}
+		value.(*clientLinkUDPSession).enqueue(buffer[:n], &queued, expires)
 	}
 }
 
@@ -307,6 +311,9 @@ func (s *TRPClient) forwardClientLinkUDP(ctx context.Context, socket *net.UDPCon
 			return
 		case packet := <-session.packets:
 			queued.Add(-int64(len(packet.data)))
+			if ctx.Err() != nil {
+				return
+			}
 			if !packet.expires.IsZero() && time.Now().After(packet.expires) {
 				continue
 			}
