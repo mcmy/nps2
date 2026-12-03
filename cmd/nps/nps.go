@@ -19,6 +19,7 @@ import (
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/install"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/npsconfig"
 	"github.com/mcmy/nps2/lib/version"
 	"github.com/mcmy/nps2/server"
 	"github.com/mcmy/nps2/server/connection"
@@ -76,11 +77,9 @@ func main() {
 		common.ConfPath = cp
 	}
 
-	if err := beego.LoadAppConfig("ini", filepath.Join(common.GetRunPath(), "conf", "nps.conf")); err != nil {
-		log.Println("load config file error", err.Error())
-		if err := beego.LoadAppConfig("ini", filepath.Join(common.GetAppPath(), "conf", "nps.conf")); err != nil {
-			log.Fatalln("load config file error", err.Error())
-		}
+	configFile := npsconfig.File(common.ConfPath, common.GetRunPath(), common.GetAppPath())
+	if err := npsconfig.Load(configFile); err != nil {
+		log.Fatalf("load configuration %s: %v", configFile, err)
 	}
 
 	pprofIp := beego.AppConfig.DefaultString("pprof_ip", "")
