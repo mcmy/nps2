@@ -199,9 +199,6 @@ func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool
 		return c
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	if tcp, ok := c.(*net.TCPConn); ok && !writes && i.Limited() {
-		_ = tcp.SetReadBuffer(max(16<<10, 4*i.chunkSize()))
-	}
 	return &pacedConn{Conn: c, ingress: i, ctx: ctx, cancel: cancel, release: release, writes: writes, packets: packets}
 }
 
