@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
-	"github.com/beego/beego/cache"
-	"github.com/beego/beego/utils/captcha"
+	"github.com/beego/beego/v2/client/cache"
+	beego "github.com/beego/beego/v2/server/web"
+	"github.com/beego/beego/v2/server/web/captcha"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
@@ -67,7 +67,7 @@ func InitLogin() {
 
 	// use beego cache system store the captcha data
 	store := cache.NewMemoryCache()
-	cpt = captcha.NewWithFilter(beego.AppConfig.String("web_base_url")+"/captcha/", store)
+	cpt = captcha.NewWithFilter(beego.AppConfig.DefaultString("web_base_url", "")+"/captcha/", store)
 	cpt.ChallengeNums = 4
 	cpt.StdWidth = 100
 	cpt.StdHeight = 50
@@ -87,7 +87,7 @@ func startLoginRecordCleaner() {
 
 func (s *LoginController) Index() {
 	// Try login implicitly, will succeed if it's configured as no-auth(empty username&password).
-	webBaseUrl := beego.AppConfig.String("web_base_url")
+	webBaseUrl := beego.AppConfig.DefaultString("web_base_url", "")
 	if s.doLogin("", "", "", false) {
 		s.Redirect(webBaseUrl+"/index/index", 302)
 		return
@@ -101,7 +101,7 @@ func (s *LoginController) Index() {
 	s.Data["public_key"], _ = crypt.GetRSAPublicKeyPEM()
 	s.Data["login_delay"] = BanTime * 1000
 	s.Data["web_base_url"] = webBaseUrl
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["version"] = server.GetVersion()
 	s.Data["year"] = server.GetCurrentYear()
 	s.Data["register_allow"], _ = beego.AppConfig.Bool("allow_user_register")
@@ -122,7 +122,7 @@ func (s *LoginController) Verify() {
 	username := s.GetString("username")
 	ip, _, _ := net.SplitHostPort(s.Ctx.Request.RemoteAddr)
 
-	httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+	httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 	if (beego.AppConfig.DefaultBool("allow_x_real_ip", false) && common.IsTrustedProxy(beego.AppConfig.DefaultString("trusted_proxy_ips", "127.0.0.1"), ip)) ||
 		(httpOnlyPass != "" && s.Ctx.Request.Header.Get("X-NPS-Http-Only") == httpOnlyPass) {
 		if realIP := s.Ctx.Request.Header.Get("X-Real-IP"); realIP != "" {
@@ -227,7 +227,7 @@ func (s *LoginController) doLogin(username, password, totp string, explicit bool
 	CleanBanRecord(false)
 
 	ip, _, _ := net.SplitHostPort(s.Ctx.Request.RemoteAddr)
-	httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+	httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 	if (beego.AppConfig.DefaultBool("allow_x_real_ip", false) && common.IsTrustedProxy(beego.AppConfig.DefaultString("trusted_proxy_ips", "127.0.0.1"), ip)) ||
 		(httpOnlyPass != "" && s.Ctx.Request.Header.Get("X-NPS-Http-Only") == httpOnlyPass) {
 		if realIP := s.Ctx.Request.Header.Get("X-Real-IP"); realIP != "" {
@@ -354,8 +354,8 @@ func (s *LoginController) Register() {
 		s.SetSession("login_nonce", nonce)
 		s.Data["login_nonce"] = nonce
 		s.Data["public_key"], _ = crypt.GetRSAPublicKeyPEM()
-		s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-		s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+		s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+		s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 		s.Data["version"] = server.GetVersion()
 		s.Data["year"] = server.GetCurrentYear()
 		s.Data["captcha_open"], _ = beego.AppConfig.Bool("open_captcha")
@@ -369,7 +369,7 @@ func (s *LoginController) Register() {
 		nonce := crypt.GetRandomString(16)
 		stored := s.GetSession("login_nonce")
 		s.SetSession("login_nonce", nonce)
-		if s.GetString("username") == "" || s.GetString("password") == "" || s.GetString("username") == beego.AppConfig.String("web_username") {
+		if s.GetString("username") == "" || s.GetString("password") == "" || s.GetString("username") == beego.AppConfig.DefaultString("web_username", "") {
 			s.Data["json"] = map[string]interface{}{"status": 0, "msg": "please check your input", "nonce": nonce}
 			s.ServeJSON()
 			return
@@ -423,7 +423,7 @@ func (s *LoginController) Register() {
 
 func (s *LoginController) Out() {
 	s.SetSession("auth", false)
-	s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
+	s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
 }
 
 // GetLoginBanList 获取当前所有封禁记录
@@ -510,13 +510,13 @@ func CleanBanRecord(force bool) {
 
 func adminAuth(username, password, totp string) bool {
 	//logs.Error("login %s %s", username, password)
-	expectedUser := beego.AppConfig.String("web_username")
+	expectedUser := beego.AppConfig.DefaultString("web_username", "")
 	if username != expectedUser {
 		//logs.Error("username is wrong")
 		return false
 	}
-	totpSecret := beego.AppConfig.String("totp_secret")
-	expectedPass := beego.AppConfig.String("web_password")
+	totpSecret := beego.AppConfig.DefaultString("totp_secret", "")
+	expectedPass := beego.AppConfig.DefaultString("web_password", "")
 	if totpSecret != "" {
 		ok := false
 		if totp != "" {

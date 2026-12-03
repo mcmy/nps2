@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/kardianos/service"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
@@ -83,21 +83,21 @@ func main() {
 		}
 	}
 
-	pprofIp := beego.AppConfig.String("pprof_ip")
+	pprofIp := beego.AppConfig.DefaultString("pprof_ip", "")
 	pprofPort := beego.AppConfig.DefaultString("pprof_port", "0")
 	if pprofPort != "0" {
 		pprofAddr := common.BuildAddress(pprofIp, pprofPort)
 		common.InitPProfByAddr(pprofAddr)
 	}
 
-	err := common.SetTimezone(beego.AppConfig.String("timezone"))
+	err := common.SetTimezone(beego.AppConfig.DefaultString("timezone", ""))
 	if err != nil {
 		logs.Warn("Set timezone error %v", err)
 	}
-	common.SetCustomDNS(beego.AppConfig.String("dns_server"))
+	common.SetCustomDNS(beego.AppConfig.DefaultString("dns_server", ""))
 	logType := beego.AppConfig.DefaultString("log", "stdout")
 	logLevel = beego.AppConfig.DefaultString("log_level", "trace")
-	logPath := beego.AppConfig.String("log_path")
+	logPath := beego.AppConfig.DefaultString("log_path", "")
 	if logPath == "" || strings.EqualFold(logPath, "on") || strings.EqualFold(logPath, "true") {
 		logPath = common.GetLogPath()
 	}
@@ -303,7 +303,7 @@ func run() {
 	go common.SyncTime()
 	connection.InitConnectionService()
 	//crypt.InitTls(filepath.Join(common.GetRunPath(), "conf", "server.pem"), filepath.Join(common.GetRunPath(), "conf", "server.key"))
-	cert, ok := common.LoadCert(beego.AppConfig.String("bridge_cert_file"), beego.AppConfig.String("bridge_key_file"))
+	cert, ok := common.LoadCert(beego.AppConfig.DefaultString("bridge_cert_file", ""), beego.AppConfig.DefaultString("bridge_key_file", ""))
 	if !ok {
 		logs.Info("Using randomly generated certificate.")
 	}

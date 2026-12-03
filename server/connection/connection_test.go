@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/mux"
 )
 

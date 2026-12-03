@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/cache"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
@@ -42,8 +42,8 @@ func NewHttpsServer(httpServer *HttpServer, l net.Listener) *HttpsServer {
 		HttpServer:      httpServer,
 		httpsStatus:     false,
 		httpsListener:   l,
-		defaultCertFile: beego.AppConfig.String("https_default_cert_file"),
-		defaultKeyFile:  beego.AppConfig.String("https_default_key_file"),
+		defaultCertFile: beego.AppConfig.DefaultString("https_default_cert_file", ""),
+		defaultKeyFile:  beego.AppConfig.DefaultString("https_default_key_file", ""),
 	}
 
 	_, https.hasDefaultCert = common.LoadCert(https.defaultCertFile, https.defaultKeyFile)

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/mux"
 	"github.com/mcmy/nps2/lib/pmux"
@@ -63,8 +63,8 @@ func InitConnectionService() {
 	BridgeWsPort = beego.AppConfig.DefaultInt("bridge_ws_port", 0)
 	BridgeWssPort = beego.AppConfig.DefaultInt("bridge_wss_port", 0)
 	BridgePath = beego.AppConfig.DefaultString("bridge_path", "/ws")
-	BridgeTrustedIps = beego.AppConfig.String("bridge_trusted_ips")
-	BridgeRealIpHeader = beego.AppConfig.String("bridge_real_ip_header")
+	BridgeTrustedIps = beego.AppConfig.DefaultString("bridge_trusted_ips", "")
+	BridgeRealIpHeader = beego.AppConfig.DefaultString("bridge_real_ip_header", "")
 	HttpIp = beego.AppConfig.DefaultString("http_proxy_ip", "0.0.0.0")
 	HttpPort = beego.AppConfig.DefaultInt("http_proxy_port", 0)
 	HttpsPort = beego.AppConfig.DefaultInt("https_proxy_port", 0)
@@ -86,7 +86,7 @@ func InitConnectionService() {
 			logs.Error("Invalid bridge port %d", BridgePort)
 			os.Exit(0)
 		}
-		pMux = pmux.NewPortMux(BridgePort, beego.AppConfig.String("web_host"), beego.AppConfig.String("bridge_host"))
+		pMux = pmux.NewPortMux(BridgePort, beego.AppConfig.DefaultString("web_host", ""), beego.AppConfig.DefaultString("bridge_host", ""))
 	}
 }
 

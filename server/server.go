@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
@@ -74,7 +74,7 @@ func InitFromDb() {
 	}
 
 	//Add a public password
-	if vkey := beego.AppConfig.String("public_vkey"); vkey != "" {
+	if vkey := beego.AppConfig.DefaultString("public_vkey", ""); vkey != "" {
 		c := file.NewClient(vkey, true, true)
 		_ = file.GetDb().NewClient(c)
 		RunList.Store(c.Id, nil)
@@ -144,7 +144,7 @@ func DealBridgeTask() {
 
 // StartNewServer start a new server
 func StartNewServer(cnf *file.Tunnel, bridgeDisconnect int) {
-	Bridge = bridge.NewTunnel(common.GetBoolByStr(beego.AppConfig.String("ip_limit")), &RunList, bridgeDisconnect)
+	Bridge = bridge.NewTunnel(common.GetBoolByStr(beego.AppConfig.DefaultString("ip_limit", "")), &RunList, bridgeDisconnect)
 	go func() {
 		if err := Bridge.StartTunnel(); err != nil {
 			logs.Error("start server bridge error %v", err)
@@ -249,7 +249,7 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		//useCache, _ := beego.AppConfig.Bool("http_cache")
 		//cacheLen, _ := beego.AppConfig.Int("http_cache_length")
 		addOrigin, _ := beego.AppConfig.Bool("http_add_origin_header")
-		httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+		httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 		service = httpproxy.NewHttpProxy(Bridge, c, httpPort, httpsPort, http3Port, httpOnlyPass, addOrigin, allowLocalProxy, HttpProxyCache)
 	}
 	return service

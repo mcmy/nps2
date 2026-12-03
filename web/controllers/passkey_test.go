@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,16 +16,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/beego/beego"
-	beegoctx "github.com/beego/beego/context"
-	"github.com/beego/beego/session"
+	beego "github.com/beego/beego/v2/server/web"
+	beegoctx "github.com/beego/beego/v2/server/web/context"
+	"github.com/beego/beego/v2/server/web/session"
 	"github.com/fxamacker/cbor/v2"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/file"
 )
 
 func TestPasskeyOrigin(t *testing.T) {
-	old := beego.AppConfig.String("passkey_origin")
+	old := beego.AppConfig.DefaultString("passkey_origin", "")
 	defer beego.AppConfig.Set("passkey_origin", old)
 	beego.AppConfig.Set("passkey_origin", "")
 	for _, tt := range []struct {
@@ -68,7 +69,7 @@ func TestPasskeyCeremonies(t *testing.T) {
 	}
 	beego.GlobalSessions = manager
 	for key, value := range map[string]string{"passkey_origin": "https://nps.example", "web_username": "admin-test", "allow_user_login": "true"} {
-		old := beego.AppConfig.String(key)
+		old := beego.AppConfig.DefaultString(key, "")
 		defer beego.AppConfig.Set(key, old)
 		beego.AppConfig.Set(key, value)
 	}
@@ -109,9 +110,10 @@ func TestPasskeyCeremonies(t *testing.T) {
 			t.Fatalf("unexpected response: %#v", result)
 		}
 	}
+	sessionCtx := context.Background()
 	admin := newSession()
-	admin.Set("auth", true)
-	admin.Set("isAdmin", true)
+	admin.Set(sessionCtx, "auth", true)
+	admin.Set(sessionCtx, "isAdmin", true)
 	anon := newSession()
 	result, _ := call(anon, map[string]interface{}{"operation": "register_begin"})
 	expect(result, false)
@@ -178,9 +180,9 @@ func TestPasskeyCeremonies(t *testing.T) {
 	}
 	c.VerifyKey = "synthetic-client"
 	client := newSession()
-	client.Set("auth", true)
-	client.Set("isAdmin", false)
-	client.Set("clientId", 1)
+	client.Set(sessionCtx, "auth", true)
+	client.Set(sessionCtx, "isAdmin", false)
+	client.Set(sessionCtx, "clientId", 1)
 	result, _ = call(client, map[string]interface{}{"operation": "list"})
 	expect(result, true)
 	if len(result["items"].([]interface{})) != 0 {
@@ -193,7 +195,7 @@ func TestPasskeyCeremonies(t *testing.T) {
 		t.Helper()
 		begin, _ := call(store, map[string]interface{}{"operation": "login_begin"})
 		expect(begin, true)
-		token := store.Get("passkey_flow").(string)
+		token := store.Get(sessionCtx, "passkey_flow").(string)
 		flow := passkeyFlows[token]
 		cd, _ := json.Marshal(map[string]interface{}{"type": "webauthn.get", "challenge": flow.Session.Challenge, "origin": origin})
 		ad := append(append([]byte{}, rp[:]...), flags, 0, 0, 0, 1)
@@ -219,7 +221,7 @@ func TestPasskeyCeremonies(t *testing.T) {
 	expect(result, false)
 	result, loggedIn := call(anon, map[string]interface{}{"operation": "login_finish", "credential": credential})
 	expect(result, true)
-	if loggedIn.Get("auth") != true || loggedIn.Get("isAdmin") != true || loggedIn.SessionID() == anon.SessionID() {
+	if loggedIn.Get(sessionCtx, "auth") != true || loggedIn.Get(sessionCtx, "isAdmin") != true || loggedIn.SessionID(sessionCtx) == anon.SessionID(sessionCtx) {
 		t.Fatal("login session not established or rotated")
 	}
 	result, _ = call(anon, map[string]interface{}{"operation": "login_finish", "credential": credential})
@@ -232,18 +234,18 @@ func TestPasskeyCeremonies(t *testing.T) {
 	RemoveAllLoginBan()
 	result, _ = call(other, map[string]interface{}{"operation": "login_begin"})
 	expect(result, true)
-	token := other.Get("passkey_flow").(string)
+	token := other.Get(sessionCtx, "passkey_flow").(string)
 	flow := passkeyFlows[token]
 	flow.Expires = time.Now().Add(-time.Second)
 	passkeyFlows[token] = flow
 	result, _ = call(other, map[string]interface{}{"operation": "login_finish", "credential": credential})
 	expect(result, false)
 	// Exercise Beego routing as well: JSON bodies and browser session cookies.
-	oldSessionOn := beego.BConfig.WebConfig.Session.SessionOn
-	beego.BConfig.WebConfig.Session.SessionOn = true
-	defer func() { beego.BConfig.WebConfig.Session.SessionOn = oldSessionOn }()
-	router := beego.NewControllerRegister()
-	router.Add("/nps/security/keys", &PasskeyController{}, "post:Handle")
+	cfg := *beego.BConfig
+	cfg.WebConfig.Session.SessionOn = true
+	router := beego.NewControllerRegisterWithCfg(&cfg)
+	controller := &PasskeyController{}
+	router.Add("/nps/security/keys", controller, beego.WithRouterMethods(controller, "post:Handle"))
 	req := httptest.NewRequest("POST", "https://nps.example/nps/security/keys", strings.NewReader(`{"operation":"login_begin"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "https://nps.example")

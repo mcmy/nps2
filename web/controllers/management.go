@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
@@ -27,7 +27,7 @@ func (s *ManagementController) Index() {
 		s.CustomAbort(http.StatusNotFound, "management UI is not installed")
 		return
 	}
-	base := strings.TrimRight(beego.AppConfig.String("web_base_url"), "/")
+	base := strings.TrimRight(beego.AppConfig.DefaultString("web_base_url", ""), "/")
 	cacheVersion := server.GetVersion()
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.css`), []byte(`/static/app/assets/app.css?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.js`), []byte(`/static/app/assets/app.js?v=`+cacheVersion))
@@ -46,7 +46,7 @@ func (s *ManagementController) Meta() {
 	nonce := crypt.GetRandomString(16)
 	s.SetSession("login_nonce", nonce)
 	publicKey, _ := crypt.GetRSAPublicKeyPEM()
-	base := strings.TrimRight(beego.AppConfig.String("web_base_url"), "/")
+	base := strings.TrimRight(beego.AppConfig.DefaultString("web_base_url", ""), "/")
 	basePath := func(path string) string { return base + path }
 	// Publish the legacy controller surface in the action catalog consumed by
 	// the migrated UI. The handlers remain responsible for the existing

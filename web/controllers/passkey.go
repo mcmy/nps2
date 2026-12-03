@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/mcmy/nps2/lib/common"
@@ -62,7 +62,7 @@ var passkeyBudgets = map[string]passkeyBudget{}
 
 func passkeyAccount(id int) (passkeyUser, error) {
 	if id == 0 {
-		return passkeyUser{account: "admin:" + beego.AppConfig.String("web_username"), name: beego.AppConfig.DefaultString("web_username", "Administrator")}, nil
+		return passkeyUser{account: "admin:" + beego.AppConfig.DefaultString("web_username", ""), name: beego.AppConfig.DefaultString("web_username", "Administrator")}, nil
 	}
 	if !beego.AppConfig.DefaultBool("allow_user_login", false) {
 		return passkeyUser{}, errors.New("account disabled")
@@ -84,7 +84,7 @@ func passkeyOrigin(r *http.Request) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" || (u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1"))) {
 		return "", errors.New("security keys require HTTPS or localhost")
 	}
-	configured := strings.TrimRight(beego.AppConfig.String("passkey_origin"), "/")
+	configured := strings.TrimRight(beego.AppConfig.DefaultString("passkey_origin", ""), "/")
 	if configured != "" {
 		if origin != configured {
 			return "", errors.New("invalid origin")
@@ -210,7 +210,7 @@ func (s *PasskeyController) Handle() {
 		}
 	}
 	ip, _, _ := net.SplitHostPort(s.Ctx.Request.RemoteAddr)
-	httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+	httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 	if (beego.AppConfig.DefaultBool("allow_x_real_ip", false) && common.IsTrustedProxy(beego.AppConfig.DefaultString("trusted_proxy_ips", "127.0.0.1"), ip)) || (httpOnlyPass != "" && s.Ctx.Request.Header.Get("X-NPS-Http-Only") == httpOnlyPass) {
 		if realIP := s.Ctx.Request.Header.Get("X-Real-IP"); realIP != "" {
 			ip = realIP

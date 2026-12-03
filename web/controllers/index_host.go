@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
@@ -13,8 +13,8 @@ import (
 
 func (s *IndexController) HostList() {
 	if s.Ctx.Request.Method == "GET" {
-		s.Data["httpProxyPort"] = beego.AppConfig.String("http_proxy_port")
-		s.Data["httpsProxyPort"] = beego.AppConfig.String("https_proxy_port")
+		s.Data["httpProxyPort"] = beego.AppConfig.DefaultString("http_proxy_port", "")
+		s.Data["httpsProxyPort"] = beego.AppConfig.DefaultString("https_proxy_port", "")
 		s.Data["client_id"] = s.getEscapeString("client_id")
 		s.Data["menu"] = "host"
 		s.SetInfo("host list")

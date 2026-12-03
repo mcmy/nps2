@@ -3,7 +3,7 @@ package controllers
 import (
 	"html/template"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -12,8 +12,8 @@ type IndexController struct {
 }
 
 func (s *IndexController) Index() {
-	s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+	s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["data"] = server.GetDashboardData(true)
 	s.SetInfo("dashboard")
 	s.display("index/index")

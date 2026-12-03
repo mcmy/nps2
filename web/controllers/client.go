@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
@@ -135,7 +135,7 @@ func (s *ClientController) Edit() {
 			return
 		} else {
 			if s.getEscapeString("web_username") != "" {
-				if s.getEscapeString("web_username") == beego.AppConfig.String("web_username") || !file.GetDb().VerifyUserName(s.getEscapeString("web_username"), c.Id) {
+				if s.getEscapeString("web_username") == beego.AppConfig.DefaultString("web_username", "") || !file.GetDb().VerifyUserName(s.getEscapeString("web_username"), c.Id) {
 					s.AjaxErr("web login username duplicate, please reset")
 					return
 				}
@@ -317,7 +317,7 @@ func (s *ClientController) Qr() {
 			text = decoded
 		}
 	} else {
-		issuer := beego.AppConfig.String("appname")
+		issuer := beego.AppConfig.DefaultString("appname", "")
 		text = crypt.BuildTotpUri(issuer, account, secret)
 	}
 	png, err := qrcode.Encode(text, qrcode.Medium, 256)

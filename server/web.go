@@ -1,12 +1,18 @@
 package server
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
-	"unsafe"
+	"strconv"
+	"sync"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
+	beecontext "github.com/beego/beego/v2/server/web/context"
+	"github.com/beego/beego/v2/server/web/session"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
@@ -16,12 +22,77 @@ import (
 	"github.com/mcmy/nps2/server/tool"
 )
 
-var _ = unsafe.Sizeof(0)
+// NPS owns the listeners, so initialize the Beego handler before serving them.
+var initWebHandler = sync.OnceValue(func() error {
+	config := beego.BConfig
+	if err := beego.AddViewPath(config.WebConfig.ViewsPath); err != nil {
+		return fmt.Errorf("initialize web templates: %w", err)
+	}
 
-//var httpNum = 0
+	manager, err := newWebSessionManager(config)
+	if err != nil {
+		return fmt.Errorf("initialize web sessions: %w", err)
+	}
+	config.WebConfig.Session.SessionOn = true
+	beego.GlobalSessions = manager
+	go manager.GC()
 
-//go:linkname initBeforeHTTPRun github.com/beego/beego.initBeforeHTTPRun
-func initBeforeHTTPRun()
+	baseURL := beego.AppConfig.DefaultString("web_base_url", "")
+	beego.SetStaticPath(baseURL+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
+	registerWebErrors()
+	if config.EnableGzip {
+		beecontext.InitGzip(
+			beego.AppConfig.DefaultInt("gzipMinLength", -1),
+			beego.AppConfig.DefaultInt("gzipCompressLevel", -1),
+			beego.AppConfig.DefaultStrings("includedMethods", []string{http.MethodGet}),
+		)
+	}
+	beego.BeeApp.Handlers.Init()
+	return nil
+})
+
+func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
+	s := config.WebConfig.Session
+	body := beego.AppConfig.DefaultString("sessionConfig", "")
+	if body != "" {
+		var conf session.ManagerConfig
+		if err := json.Unmarshal([]byte(body), &conf); err != nil {
+			return nil, err
+		}
+		return session.NewManager(s.SessionProvider, &conf)
+	}
+	return session.NewManager(s.SessionProvider, &session.ManagerConfig{
+		CookieName:              s.SessionName,
+		EnableSetCookie:         s.SessionAutoSetCookie,
+		Gclifetime:              s.SessionGCMaxLifetime,
+		Secure:                  config.Listen.EnableHTTPS,
+		CookieLifeTime:          s.SessionCookieLifeTime,
+		ProviderConfig:          filepath.ToSlash(s.SessionProviderConfig),
+		DisableHTTPOnly:         s.SessionDisableHTTPOnly,
+		Domain:                  s.SessionDomain,
+		EnableSidInHTTPHeader:   s.SessionEnableSidInHTTPHeader,
+		SessionNameInHTTPHeader: s.SessionNameInHTTPHeader,
+		EnableSidInURLQuery:     s.SessionEnableSidInURLQuery,
+		CookieSameSite:          s.SessionCookieSameSite,
+		SessionIDPrefix:         s.SessionIDPrefix,
+	})
+}
+
+func registerWebErrors() {
+	for _, code := range []int{
+		http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge,
+		http.StatusExpectationFailed, http.StatusUnprocessableEntity, http.StatusInternalServerError,
+		http.StatusNotImplemented, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+	} {
+		key := strconv.Itoa(code)
+		if _, registered := beego.ErrorMaps[key]; !registered {
+			beego.ErrorHandler(key, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, http.StatusText(code))
+			})
+		}
+	}
+}
 
 type WebServer struct {
 	proxy.BaseServer
@@ -29,36 +100,36 @@ type WebServer struct {
 }
 
 func (s *WebServer) Start() error {
+	if err := initWebHandler(); err != nil {
+		return err
+	}
+	handler := beego.BeeApp.Handlers
 	ip := connection.WebIp
 	p := connection.WebPort
 
-	beego.BConfig.WebConfig.Session.SessionOn = true
-	beego.SetStaticPath(beego.AppConfig.String("web_base_url")+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
-	initBeforeHTTPRun()
-
 	if tool.WebServerListener != nil {
 		_ = tool.WebServerListener.Close()
-		tool.WebServerListener = nil
 	}
 	lAddr := &net.TCPAddr{IP: net.ParseIP(ip), Port: p}
-	tool.WebServerListener = conn.NewVirtualListener(lAddr)
+	virtualListener := conn.NewVirtualListener(lAddr)
+	tool.WebServerListener = virtualListener
 
 	errCh := make(chan error, 2)
 
 	go func() {
-		errCh <- http.Serve(tool.WebServerListener, beego.BeeApp.Handlers)
+		errCh <- http.Serve(virtualListener, handler)
 	}()
 
 	if p > 0 {
 		if l, err := connection.GetWebManagerListener(); err == nil {
 			s.tcpListener = l
 			go func() {
-				if beego.AppConfig.String("web_open_ssl") == "true" {
-					keyPath := beego.AppConfig.String("web_key_file")
-					certPath := beego.AppConfig.String("web_cert_file")
-					errCh <- http.ServeTLS(l, beego.BeeApp.Handlers, certPath, keyPath)
+				if beego.AppConfig.DefaultString("web_open_ssl", "") == "true" {
+					keyPath := beego.AppConfig.DefaultString("web_key_file", "")
+					certPath := beego.AppConfig.DefaultString("web_cert_file", "")
+					errCh <- http.ServeTLS(l, handler, certPath, keyPath)
 				} else {
-					errCh <- http.Serve(l, beego.BeeApp.Handlers)
+					errCh <- http.Serve(l, handler)
 				}
 			}()
 		} else {
