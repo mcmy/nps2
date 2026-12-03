@@ -147,6 +147,13 @@ func StartPortMux(tcp, tls, ws, wss bool) error {
 	if len(groups) > 1 && len(groups[wildcardListenIP]) > 0 {
 		return fmt.Errorf("overlapping wildcard and specific TCP listen IPs on port %d: %s", port, strings.Join(ips, ", "))
 	}
+	managerHTTPS := beego.AppConfig.DefaultBool("web_open_ssl", false)
+	for _, ip := range ips {
+		if err := validateSharedRoutes(groups[ip], managerHTTPS); err != nil {
+			addr := net.TCPAddr{IP: net.ParseIP(ip), Port: port}
+			return fmt.Errorf("invalid shared listener configuration on %s: %w", addr.String(), err)
+		}
+	}
 
 	var muxes []*pmux.PortMux
 	var bindings [routeCount]muxBinding
