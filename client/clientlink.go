@@ -8,12 +8,14 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/mux"
+	"github.com/mcmy/nps2/lib/rate"
 	"github.com/quic-go/quic-go"
 )
 
@@ -132,13 +134,24 @@ func listenClientLink(request conn.ClientLinkListener) (net.Listener, *net.UDPCo
 		return nil, nil, err
 	}
 	family := "6"
-	if net.ParseIP(host).To4() != nil {
+	ip := net.ParseIP(host)
+	if ip.To4() != nil {
 		family = "4"
 	}
 
 	var tcp net.Listener
 	if wantTCP {
-		tcp, err = net.Listen(common.CONN_TCP+family, address)
+		var config net.ListenConfig
+		if size, _ := clientLinkTCPBuffers(ip, request.Ingress); size > 0 {
+			config.Control = func(_, _ string, raw syscall.RawConn) error {
+				return raw.Control(func(fd uintptr) {
+					if err := setReceiveBuffer(fd, size); err != nil {
+						logs.Trace("clientlink TCP receive buffer: %v", err)
+					}
+				})
+			}
+		}
+		tcp, err = config.Listen(context.Background(), common.CONN_TCP+family, address)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -161,7 +174,29 @@ func listenClientLink(request conn.ClientLinkListener) (net.Listener, *net.UDPCo
 	return tcp, udp, nil
 }
 
+// A local producer can queue seconds of data before a slow relay
+// starts. Set the listener window before the handshake. Leave fast paths
+// and non-loopback paths eligible for kernel receive-window autotuning.
+func clientLinkTCPBuffers(ip net.IP, policy []rate.Budget) (receiveBuffer, maxRead int) {
+	if !ip.IsLoopback() {
+		return 0, 0
+	}
+	var limit int64
+	for _, b := range policy {
+		if b.Key != "" && b.BytesPerSecond > 0 && (limit == 0 || b.BytesPerSecond < limit) {
+			limit = b.BytesPerSecond
+		}
+	}
+	if limit == 0 || limit > 1<<20 {
+		return 0, 0
+	}
+	// Allow roughly 80 ms of input, with a floor for small bursts.
+	// Reserve up to 8 ms per read so a busy stream leaves room for small reads.
+	return int(max(int64(16<<10), 4*(limit/50))), int(max(int64(1), limit/125))
+}
+
 func (s *TRPClient) serveClientLinkTCP(ctx context.Context, listener net.Listener, request conn.ClientLinkListener) {
+	_, maxRead := clientLinkTCPBuffers(listener.Addr().(*net.TCPAddr).IP, request.Ingress)
 	// Leave excess requests in the kernel backlog while bridge handshakes are pending.
 	pending := make(chan struct{}, 64)
 	for {
@@ -182,7 +217,7 @@ func (s *TRPClient) serveClientLinkTCP(ctx context.Context, listener net.Listene
 				return
 			}
 			defer data.Close()
-			source = s.ingress.Wrap(source, request.Ingress, false, false)
+			source = s.ingress.WrapStreamReader(source, request.Ingress, maxRead)
 			relayClientLink(ctx, source, data, common.CONN_TCP)
 		}()
 	}

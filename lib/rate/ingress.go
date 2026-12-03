@@ -58,13 +58,32 @@ type IngressRegistry struct {
 
 type ingressBucket struct {
 	*Rate
-	live *LiveBudget
-	refs int
+	live           *LiveBudget
+	refs           int
+	smallReadUntil atomic.Int64
 }
 
 type Ingress struct {
-	buckets []*ingressBucket
-	chunk   int
+	buckets          []*ingressBucket
+	chunk            int
+	interactiveChunk int
+}
+
+var streamClock = time.Now()
+
+// Short reservations reduce head-of-line delay while interactive traffic is
+// active on a shared budget. Bulk-only streams keep their larger reads.
+func (i *Ingress) streamReadSize() int {
+	size := i.chunkSize()
+	if i.interactiveChunk > 0 {
+		now := time.Since(streamClock).Nanoseconds()
+		for _, b := range i.buckets {
+			if b.smallReadUntil.Load() > now {
+				return min(size, i.interactiveChunk)
+			}
+		}
+	}
+	return size
 }
 
 func (b *ingressBucket) current() *Rate {
@@ -194,10 +213,21 @@ type pacedConn struct {
 }
 
 func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool) net.Conn {
+	return r.wrap(c, policy, writes, packets, 0)
+}
+
+// WrapStreamReader uses shorter reservations while small reads are active on
+// the same budget. A zero cap uses the normal ingress chunk size.
+func (r *IngressRegistry) WrapStreamReader(c net.Conn, policy []Budget, maxRead int) net.Conn {
+	return r.wrap(c, policy, false, false, maxRead)
+}
+
+func (r *IngressRegistry) wrap(c net.Conn, policy []Budget, writes, packets bool, maxRead int) net.Conn {
 	i, release := r.Acquire(policy)
 	if i == nil {
 		return c
 	}
+	i.interactiveChunk = maxRead
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pacedConn{Conn: c, ingress: i, ctx: ctx, cancel: cancel, release: release, writes: writes, packets: packets}
 }
@@ -332,8 +362,16 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 		c.pending, c.pendingErr = nil, nil
 		return n, err
 	}
-	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunkSize())])
+	n, err := c.Conn.Read(p[:min(len(p), c.ingress.streamReadSize())])
 	if n > 0 {
+		// Briefly share the small-read hint with bulk readers on this budget.
+		// Only count reads well below the cap so full chunks cannot renew it.
+		if n <= min(256, c.ingress.interactiveChunk/2) {
+			until := int64(time.Since(streamClock) + 100*time.Millisecond)
+			for _, b := range c.ingress.buckets {
+				b.smallReadUntil.Store(until)
+			}
+		}
 		if _, waitErr := c.wait(n, charged[:0]); waitErr != nil {
 			if errors.Is(waitErr, os.ErrDeadlineExceeded) {
 				c.pending = append([]byte(nil), p[:n]...)

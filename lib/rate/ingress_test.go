@@ -56,3 +56,42 @@ func TestIngressDatagramDebtAndUnlimited(t *testing.T) {
 		t.Fatal("unlimited socket wrapped")
 	}
 }
+
+func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
+	var registry IngressRegistry
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	const maxRead = 128
+	policy := []Budget{{Key: "task", BytesPerSecond: 256 << 10}}
+	c := registry.WrapStreamReader(raw, policy, maxRead)
+	defer c.Close()
+	other, release := registry.Acquire(policy)
+	defer release()
+	other.interactiveChunk = maxRead
+	if got := other.streamReadSize(); got != other.chunk {
+		t.Fatalf("bulk-only read size = %d, want %d", got, other.chunk)
+	}
+	if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = peer.Write([]byte{42})
+		_, _ = peer.Write(make([]byte, maxRead*2))
+	}()
+	buf := make([]byte, maxRead*2)
+	if n, err := c.Read(buf); err != nil || n != 1 || buf[0] != 42 {
+		t.Fatalf("short read = %d, %v (first byte %d)", n, err, buf[0])
+	}
+	if got := other.streamReadSize(); got != maxRead {
+		t.Fatalf("shared read size after a small read = %d, want %d", got, maxRead)
+	}
+	for range 2 {
+		if n, err := c.Read(buf); err != nil || n != maxRead {
+			t.Fatalf("bulk read = %d, %v, want %d bytes", n, err, maxRead)
+		}
+	}
+	other.buckets[0].smallReadUntil.Store(time.Since(streamClock).Nanoseconds() - 1)
+	if got := other.streamReadSize(); got != other.chunk {
+		t.Fatalf("read size after interactive traffic subsides = %d, want %d", got, other.chunk)
+	}
+}
