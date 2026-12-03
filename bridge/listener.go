@@ -2,8 +2,8 @@ package bridge
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"time"
 
@@ -16,79 +16,60 @@ import (
 )
 
 func (s *Bridge) StartTunnel() error {
+	routes := []struct {
+		name    string
+		enabled bool
+		listen  func() (net.Listener, error)
+		virtual **conn.VirtualListener
+	}{
+		{"TCP", ServerTcpEnable, connection.GetBridgeTcpListener, &s.VirtualTcpListener},
+		{"TLS", ServerTlsEnable, connection.GetBridgeTlsListener, &s.VirtualTlsListener},
+		{"WS", ServerWsEnable, connection.GetBridgeWsListener, &s.VirtualWsListener},
+		{"WSS", ServerWssEnable, connection.GetBridgeWssListener, &s.VirtualWssListener},
+	}
+	listeners := make([]net.Listener, len(routes))
+	for i, route := range routes {
+		if !route.enabled {
+			continue
+		}
+		listener, err := route.listen()
+		if err != nil {
+			for _, bound := range listeners[:i] {
+				if bound != nil {
+					_ = bound.Close()
+				}
+			}
+			return fmt.Errorf("%s bridge listener: %w", route.name, err)
+		}
+		listeners[i] = listener
+	}
+
+	for i, route := range routes {
+		var addr net.Addr
+		if listeners[i] != nil {
+			addr = listeners[i].Addr()
+		}
+		*route.virtual = conn.NewVirtualListener(addr)
+	}
 	go s.ping()
-	// tcp
-	s.VirtualTcpListener = conn.NewVirtualListener(nil)
 	go conn.Accept(s.VirtualTcpListener, func(c net.Conn) {
 		s.CliProcess(conn.NewConn(c), common.CONN_TCP)
 	})
-	if ServerTcpEnable {
-		go func() {
-			listener, err := connection.GetBridgeTcpListener()
-			if err != nil {
-				logs.Error("%v", err)
-				os.Exit(0)
-				return
-			}
-			s.VirtualTcpListener.SetAddr(listener.Addr())
-			conn.Accept(listener, s.VirtualTcpListener.ServeVirtual)
-		}()
-	}
-
-	// tls
-	s.VirtualTlsListener = conn.NewVirtualListener(nil)
 	go conn.Accept(s.VirtualTlsListener, func(c net.Conn) {
 		s.CliProcess(conn.NewConn(tls.Server(c, &tls.Config{Certificates: []tls.Certificate{crypt.GetCert()}})), common.CONN_TLS)
 	})
-	if ServerTlsEnable {
-		go func() {
-			tlsListener, tlsErr := connection.GetBridgeTlsListener()
-			if tlsErr != nil {
-				logs.Error("%v", tlsErr)
-				os.Exit(0)
-				return
-			}
-			s.VirtualTlsListener.SetAddr(tlsListener.Addr())
-			conn.Accept(tlsListener, s.VirtualTlsListener.ServeVirtual)
-		}()
-	}
-
-	// ws
-	s.VirtualWsListener = conn.NewVirtualListener(nil)
 	wsLn := conn.NewWSListener(s.VirtualWsListener, connection.BridgePath, connection.BridgeTrustedIps, connection.BridgeRealIpHeader)
 	go conn.Accept(wsLn, func(c net.Conn) {
 		s.CliProcess(conn.NewConn(c), common.CONN_WS)
 	})
-	if ServerWsEnable {
-		go func() {
-			wsListener, wsErr := connection.GetBridgeWsListener()
-			if wsErr != nil {
-				logs.Error("%v", wsErr)
-				os.Exit(0)
-				return
-			}
-			s.VirtualWsListener.SetAddr(wsListener.Addr())
-			conn.Accept(wsListener, s.VirtualWsListener.ServeVirtual)
-		}()
-	}
-
-	// wss
-	s.VirtualWssListener = conn.NewVirtualListener(nil)
 	wssLn := conn.NewWSSListener(s.VirtualWssListener, connection.BridgePath, crypt.GetCert(), connection.BridgeTrustedIps, connection.BridgeRealIpHeader)
 	go conn.Accept(wssLn, func(c net.Conn) {
 		s.CliProcess(conn.NewConn(c), common.CONN_WSS)
 	})
-	if ServerWssEnable {
-		go func() {
-			wssListener, wssErr := connection.GetBridgeWssListener()
-			if wssErr != nil {
-				logs.Error("%v", wssErr)
-				os.Exit(0)
-				return
-			}
-			s.VirtualWssListener.SetAddr(wssListener.Addr())
-			conn.Accept(wssListener, s.VirtualWssListener.ServeVirtual)
-		}()
+	for i, listener := range listeners {
+		if listener != nil {
+			go conn.Accept(listener, (*routes[i].virtual).ServeVirtual)
+		}
 	}
 	// kcp
 	if ServerKcpEnable {
