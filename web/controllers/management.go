@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
@@ -33,12 +34,10 @@ func (s *ManagementController) Index() {
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.css`), []byte(`/static/app/assets/app.css?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.js`), []byte(`/static/app/assets/app.js?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/client.js`), []byte(`/static/app/assets/client.js?v=`+cacheVersion))
-	body = bytes.ReplaceAll(body, []byte("__NPS_BASE__"), []byte(base))
-	if base != "" {
-		body = bytes.ReplaceAll(body, []byte(`"/static/app/`), []byte(`"`+base+`/static/app/`))
-	}
+	// Apply both prefix substitutions in one pass so inserted URLs stay intact.
+	prefixes := strings.NewReplacer("__NPS_BASE__", base, `"/static/app/`, `"`+base+`/static/app/`)
 	s.Ctx.Output.ContentType("text/html")
-	s.Ctx.Output.Body(body)
+	s.Ctx.Output.Body([]byte(prefixes.Replace(string(body))))
 }
 
 // Meta exposes only the existing login protocol state needed by the new UI.
