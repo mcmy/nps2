@@ -2,7 +2,7 @@ package version
 
 import "fmt"
 
-const VERSION = "0.36.1"
+const VERSION = "0.37.0"
 const MinVer = 7
 
 var MinVersions = []string{
@@ -16,6 +16,7 @@ var MinVersions = []string{
 	"0.33.0", // 7
 	"0.34.0", // 8
 	"0.35.0", // 9
+	"0.37.0", // 10
 }
 
 func GetVersion(index int) string {
