@@ -146,21 +146,24 @@ func (s *ManagementController) Global() {
 		s.CustomAbort(http.StatusForbidden, "administrator access required")
 		return
 	}
-	if s.Ctx.Request.Method == http.MethodGet {
+	switch s.Ctx.Request.Method {
+	case http.MethodGet:
 		global := file.GetDb().GetGlobal()
 		rules := ""
 		if global != nil {
 			rules = global.BlackIpList.Text("\n")
 		}
 		s.Data["json"] = map[string]interface{}{"item": map[string]interface{}{"entry_acl_mode": 0, "entry_acl_rules": rules}}
-		s.ServeJSON()
+	case http.MethodPost:
+		if err := file.GetDb().SaveGlobal(s.GetString("entry_acl_rules")); err != nil {
+			s.Data["json"] = map[string]interface{}{"status": 0, "msg": err.Error()}
+		} else {
+			s.Data["json"] = map[string]interface{}{"status": 1, "msg": "save success"}
+		}
+	default:
+		s.Ctx.Output.Header("Allow", "GET, POST")
+		s.Ctx.ResponseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if err := file.GetDb().SaveGlobal(s.GetString("entry_acl_rules")); err != nil {
-		s.Data["json"] = map[string]interface{}{"status": 0, "msg": err.Error()}
-		s.ServeJSON()
-		return
-	}
-	s.Data["json"] = map[string]interface{}{"status": 1, "msg": "save success"}
 	s.ServeJSON()
 }
