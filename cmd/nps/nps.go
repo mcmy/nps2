@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -268,7 +269,7 @@ func (p *nps) Stop(_ service.Service) error {
 	if p.web != nil {
 		err := p.web.Close()
 		p.web = nil
-		return err
+		return errors.Join(err, connection.ClosePortMux())
 	}
 	return nil
 }
@@ -306,5 +307,12 @@ func run() (*server.WebServer, error) {
 	bridge.ServerTlsEnable = beego.AppConfig.DefaultBool("tls_enable", true) && connection.BridgeTlsPort != 0 && bridgeType == "tcp"
 	bridge.ServerWsEnable = beego.AppConfig.DefaultBool("ws_enable", true) && connection.BridgeWsPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
 	bridge.ServerWssEnable = beego.AppConfig.DefaultBool("wss_enable", true) && connection.BridgeWssPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
-	return server.StartNPS(timeout)
+	if err := connection.StartPortMux(bridge.ServerTcpEnable, bridge.ServerTlsEnable, bridge.ServerWsEnable, bridge.ServerWssEnable); err != nil {
+		return nil, err
+	}
+	web, err := server.StartNPS(timeout)
+	if err != nil {
+		return nil, errors.Join(err, connection.ClosePortMux())
+	}
+	return web, nil
 }

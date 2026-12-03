@@ -1,6 +1,9 @@
 package connection
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -68,7 +71,6 @@ mux_ping_interval = 8
 	if err := beego.LoadAppConfig("ini", configPath); err != nil {
 		t.Fatalf("load app config: %v", err)
 	}
-	pMux = nil
 
 	InitConnectionService()
 
@@ -112,7 +114,6 @@ func TestGetBridgeListenersInvalidPort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pMux = nil
 			tt.set()
 			l, err := tt.call()
 			if err == nil || l != nil {
@@ -123,7 +124,6 @@ func TestGetBridgeListenersInvalidPort(t *testing.T) {
 }
 
 func TestGetBridgeTcpListenerValid(t *testing.T) {
-	pMux = nil
 	BridgeTcpIp = "127.0.0.1"
 	BridgeTcpPort = getAvailablePort(t)
 
@@ -158,7 +158,6 @@ func TestGetBridgeTlsWsWssListenersValid(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pMux = nil
 			tt.set()
 			l, err := tt.call()
 			if err != nil {
@@ -167,4 +166,88 @@ func TestGetBridgeTlsWsWssListenersValid(t *testing.T) {
 			_ = l.Close()
 		})
 	}
+}
+
+func TestSharedPortLateListenerAndRestart(t *testing.T) {
+	port := getAvailablePort(t)
+	config := writeTestConfig(t, fmt.Sprintf("bridge_port=%d\nbridge_tcp_port=%d\nweb_port=%d\nweb_host=manager.example\n", port, port, port))
+	if err := beego.LoadAppConfig("ini", config); err != nil {
+		t.Fatal(err)
+	}
+	InitConnectionService()
+	if err := StartPortMux(true, false, false, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ClosePortMux()
+		sharedListener.Lock()
+		sharedListener.mux = nil
+		sharedListener.port = 0
+		sharedListener.closed = false
+		sharedListener.Unlock()
+	})
+	if err := StartPortMux(true, false, false, false); err == nil {
+		t.Fatal("started a second port mux")
+	}
+
+	firstRequest := func() {
+		t.Helper()
+		const request = "GET / HTTP/1.1\r\nHost: manager.example\r\n\r\n"
+		remote, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = remote.Close() })
+		if _, err := io.WriteString(remote, request); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		listener, err := GetWebManagerListener()
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			c, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			defer func() { _ = c.Close() }()
+			_ = c.SetReadDeadline(time.Now().Add(time.Second))
+			got := make([]byte, len(request))
+			if _, err := io.ReadFull(c, got); err != nil {
+				done <- err
+			} else if string(got) != request {
+				done <- fmt.Errorf("got request %q", got)
+			} else {
+				done <- nil
+			}
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("first request did not reach Web management")
+		}
+	}
+	firstRequest()
+	for range 2 {
+		if err := ClosePortMux(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lateListener, err := GetBridgeTcpListener()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lateListener.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("late bridge listener Accept = %v, want net.ErrClosed", err)
+	}
+	if err := StartPortMux(true, false, false, false); err != nil {
+		t.Fatalf("restart shared listener: %v", err)
+	}
+	firstRequest()
 }
