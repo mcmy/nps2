@@ -321,7 +321,7 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 
 	// Create a tunnel link to npc; pass SOCKS5 UDP frames as-is.
 	link := conn.NewLink("udp5", "", s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, c.RemoteAddr().String(), s.AllowLocalProxy && s.Task.Target.LocalProxy)
-	link.Ingress = s.Task.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(s.Task, link.LocalProxy || s.Task.Client.Id < 0)
 	link.Option.Timeout = 180 * time.Second
 
 	target, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
@@ -340,7 +340,7 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 	var firstUDPIP net.IP
 	var clientAddr atomic.Pointer[net.UDPAddr]
 
-	ingress, release := rate.ServerIngress.Acquire(s.Task.IngressPolicy("upload"))
+	ingress, release := rate.ServerIngress.Acquire(s.Task.LocalIngressPolicy("upload"))
 	defer release()
 	// Local UDP -> tunnel
 	go func() {

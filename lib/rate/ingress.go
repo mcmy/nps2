@@ -15,7 +15,39 @@ import (
 type Budget struct {
 	Key            string
 	BytesPerSecond int64
+	live           *LiveBudget
 }
+
+// LiveBudget belongs to a local client. Reservations retain their generation
+// so a refund for an old limit can never credit the replacement bucket.
+type LiveBudget struct {
+	current atomic.Pointer[Rate]
+}
+
+func newIngressRate(bps int64) *Rate {
+	r := NewRate(bps)
+	r.burstNs = int64(20 * time.Millisecond)
+	atomic.StoreInt64(&r.tat, -r.burstNs)
+	return r
+}
+
+// SetLimit is serialized by the client configuration lock.
+func (l *LiveBudget) SetLimit(bps int64) {
+	old := l.current.Load()
+	if old.Limit() == bps {
+		return
+	}
+	var next *Rate
+	if bps > 0 {
+		next = newIngressRate(bps)
+	}
+	l.current.Store(next)
+	if old != nil {
+		old.Stop()
+	}
+}
+
+func (l *LiveBudget) Budget() Budget { return Budget{live: l} }
 
 var ServerIngress IngressRegistry
 
@@ -26,12 +58,44 @@ type IngressRegistry struct {
 
 type ingressBucket struct {
 	*Rate
+	live *LiveBudget
 	refs int
 }
 
 type Ingress struct {
 	buckets []*ingressBucket
 	chunk   int
+}
+
+func (b *ingressBucket) current() *Rate {
+	if b.live != nil {
+		return b.live.current.Load()
+	}
+	return b.Rate
+}
+
+func (i *Ingress) Limited() bool {
+	if i == nil {
+		return false
+	}
+	for _, b := range i.buckets {
+		if b.current().Limit() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (i *Ingress) chunkSize() int {
+	chunk := i.chunk
+	for _, b := range i.buckets {
+		if b.live != nil {
+			if limit := b.current().Limit(); limit > 0 {
+				chunk = min(chunk, int(max(int64(1), min(int64(chunk), limit/50))))
+			}
+		}
+	}
+	return chunk
 }
 
 func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
@@ -46,15 +110,16 @@ func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
 	i := &Ingress{chunk: 32 << 10}
 	var keys []string
 	for _, b := range policy {
+		if b.live != nil {
+			i.buckets = append(i.buckets, &ingressBucket{live: b.live})
+			continue
+		}
 		if b.BytesPerSecond <= 0 || b.Key == "" {
 			continue
 		}
 		slot := r.buckets[b.Key]
 		if slot == nil {
-			limiter := NewRate(b.BytesPerSecond)
-			limiter.burstNs = int64(20 * time.Millisecond)
-			atomic.StoreInt64(&limiter.tat, -limiter.burstNs)
-			slot = &ingressBucket{Rate: limiter}
+			slot = &ingressBucket{Rate: newIngressRate(b.BytesPerSecond)}
 			r.buckets[b.Key] = slot
 		} else {
 			slot.SetLimit(b.BytesPerSecond)
@@ -64,7 +129,7 @@ func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
 		keys = append(keys, b.Key)
 		i.chunk = min(i.chunk, int(min(int64(32<<10), max(int64(1), b.BytesPerSecond/50))))
 	}
-	if len(keys) == 0 {
+	if len(i.buckets) == 0 {
 		return nil, func() {}
 	}
 	return i, sync.OnceFunc(func() {
@@ -86,19 +151,26 @@ func (i *Ingress) AllowPacket(n int) bool {
 	if i == nil || n <= 0 {
 		return true
 	}
-	for j, b := range i.buckets {
+	var charged [2]*Rate
+	paid := charged[:0]
+	for _, slot := range i.buckets {
+		b := slot.current()
+		if b == nil {
+			continue
+		}
 		now := b.nowNs()
 		for {
 			prev := atomic.LoadInt64(&b.tat)
 			if prev > now {
-				for _, paid := range i.buckets[:j] {
-					paid.ReturnBucket(int64(n))
+				for _, r := range paid {
+					r.ReturnBucket(int64(n))
 				}
 				return false
 			}
 			next := clampAdd(max(prev, now-b.burstNs), bytesToNsCeil(int64(n), b.Limit()))
 			if atomic.CompareAndSwapInt64(&b.tat, prev, next) {
 				atomic.AddInt64(&b.bytesAcc, int64(n))
+				paid = append(paid, b)
 				break
 			}
 		}
@@ -127,23 +199,33 @@ func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool
 		return c
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	if tcp, ok := c.(*net.TCPConn); ok && !writes {
-		_ = tcp.SetReadBuffer(max(16<<10, 4*i.chunk))
+	if tcp, ok := c.(*net.TCPConn); ok && !writes && i.Limited() {
+		_ = tcp.SetReadBuffer(max(16<<10, 4*i.chunkSize()))
 	}
 	return &pacedConn{Conn: c, ingress: i, ctx: ctx, cancel: cancel, release: release, writes: writes, packets: packets}
 }
 
-func (c *pacedConn) wait(n int) error {
-	for j, b := range c.ingress.buckets {
-		delay, stop := b.reserve(int64(n))
-		if err := c.waitReservation(time.Duration(delay), stop); err != nil {
-			for _, paid := range c.ingress.buckets[:j+1] {
-				paid.ReturnBucket(int64(n))
+func (c *pacedConn) wait(n int, paid []*Rate) ([]*Rate, error) {
+	for _, slot := range c.ingress.buckets {
+		for {
+			b := slot.current()
+			delay, stop := b.reserve(int64(n))
+			err := c.waitReservation(time.Duration(delay), stop)
+			if err != nil {
+				b.ReturnBucket(int64(n))
+				for _, r := range paid {
+					r.ReturnBucket(int64(n))
+				}
+				return nil, err
 			}
-			return err
+			if slot.live != nil && b != slot.current() {
+				continue
+			}
+			paid = append(paid, b)
+			break
 		}
 	}
-	return nil
+	return paid, nil
 }
 
 func (c *pacedConn) waitReservation(delay time.Duration, stop <-chan struct{}) error {
@@ -238,9 +320,10 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
+	var charged [2]*Rate
 	if len(c.pending) > 0 {
 		n := min(len(p), len(c.pending))
-		if err := c.wait(n); err != nil {
+		if _, err := c.wait(n, charged[:0]); err != nil {
 			return 0, err
 		}
 		copy(p, c.pending[:n])
@@ -252,9 +335,9 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 		c.pending, c.pendingErr = nil, nil
 		return n, err
 	}
-	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunk)])
+	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunkSize())])
 	if n > 0 {
-		if waitErr := c.wait(n); waitErr != nil {
+		if _, waitErr := c.wait(n, charged[:0]); waitErr != nil {
 			if errors.Is(waitErr, os.ErrDeadlineExceeded) {
 				c.pending = append([]byte(nil), p[:n]...)
 				c.pendingErr = err
@@ -270,13 +353,15 @@ func (c *pacedConn) Write(p []byte) (int, error) {
 	}
 	total := 0
 	for len(p) > 0 {
-		chunk := p[:min(len(p), c.ingress.chunk)]
-		if err := c.wait(len(chunk)); err != nil {
+		chunk := p[:min(len(p), c.ingress.chunkSize())]
+		var charged [2]*Rate
+		paid, err := c.wait(len(chunk), charged[:0])
+		if err != nil {
 			return total, err
 		}
 		n, err := c.Conn.Write(chunk)
 		if unused := len(chunk) - n; unused > 0 {
-			for _, b := range c.ingress.buckets {
+			for _, b := range paid {
 				b.ReturnBucket(int64(unused))
 			}
 		}

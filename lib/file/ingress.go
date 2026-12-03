@@ -1,13 +1,19 @@
 package file
 
 import (
-	"github.com/mcmy/nps2/lib/rate"
 	"strconv"
+
+	"github.com/mcmy/nps2/lib/rate"
 )
 
-func clientBudget(c *Client) []rate.Budget {
+func clientBudget(c *Client, local bool) []rate.Budget {
 	if c == nil {
 		return nil
+	}
+	if local {
+		c.Lock()
+		defer c.Unlock()
+		return []rate.Budget{c.localIngressLocked().Budget()}
 	}
 	c.RLock()
 	defer c.RUnlock()
@@ -17,6 +23,30 @@ func clientBudget(c *Client) []rate.Budget {
 	return nil
 }
 
+func (c *Client) localIngressLocked() *rate.LiveBudget {
+	if c.ingress == nil {
+		c.ingress = new(rate.LiveBudget)
+		c.ingress.SetLimit(c.Rate.Limit())
+	}
+	return c.ingress
+}
+
+func (c *Client) SetRateLimit(kib int) {
+	c.Lock()
+	defer c.Unlock()
+	c.RateLimit = kib
+	bps := int64(max(0, kib)) * 1024
+	if c.Rate == nil {
+		c.Rate = rate.NewRate(bps)
+	} else if c.Rate.Limit() != bps {
+		c.Rate.ResetLimit(bps)
+	}
+	c.Rate.Start()
+	if c.ingress != nil {
+		c.ingress.SetLimit(bps)
+	}
+}
+
 func appendBudget(b []rate.Budget, scope string, id int, dir string, bps int64) []rate.Budget {
 	if bps <= 0 {
 		return b
@@ -24,28 +54,36 @@ func appendBudget(b []rate.Budget, scope string, id int, dir string, bps int64) 
 	return append(b, rate.Budget{Key: scope + "/" + strconv.Itoa(id) + "/" + dir, BytesPerSecond: bps})
 }
 
-func (h *Host) IngressPolicy(dir string) []rate.Budget {
+func (h *Host) IngressPolicy(dir string) []rate.Budget { return h.ingressPolicy(dir, false) }
+
+func (h *Host) LocalIngressPolicy(dir string) []rate.Budget { return h.ingressPolicy(dir, true) }
+
+func (h *Host) ingressPolicy(dir string, local bool) []rate.Budget {
 	h.RLock()
 	defer h.RUnlock()
-	return appendBudget(clientBudget(h.Client), "host", h.Id, dir, int64(h.RateLimit)*1024)
+	return appendBudget(clientBudget(h.Client, local), "host", h.Id, dir, int64(h.RateLimit)*1024)
 }
 
-func (t *Tunnel) IngressPolicy(dir string) []rate.Budget {
+func (t *Tunnel) IngressPolicy(dir string) []rate.Budget { return t.ingressPolicy(dir, false) }
+
+func (t *Tunnel) LocalIngressPolicy(dir string) []rate.Budget { return t.ingressPolicy(dir, true) }
+
+func (t *Tunnel) ingressPolicy(dir string, local bool) []rate.Budget {
 	if t == nil {
 		return nil
 	}
 	if t.ingressHost != nil {
-		return t.ingressHost.IngressPolicy(dir)
+		return t.ingressHost.ingressPolicy(dir, local)
 	}
 	t.RLock()
 	defer t.RUnlock()
-	return appendBudget(clientBudget(t.Client), "task", t.Id, dir, int64(t.RateLimit)*1024)
+	return appendBudget(clientBudget(t.Client, local), "task", t.Id, dir, int64(t.RateLimit)*1024)
 }
 
 func (t *Tunnel) ClientLinkIngress(target *Client) []rate.Budget {
-	b := clientBudget(t.Client)
+	b := clientBudget(t.Client, false)
 	if target != nil && target.Id != t.Client.Id {
-		b = append(b, clientBudget(target)...)
+		b = append(b, clientBudget(target, false)...)
 	}
 	return appendBudget(b, "link", t.Id, "shared", int64(t.LinkRateLimit)*1024)
 }

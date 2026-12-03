@@ -78,14 +78,9 @@ func (s *UdpModeServer) Serve() error {
 	if closed || listener == nil {
 		return net.ErrClosed
 	}
-	policy := s.Task.IngressPolicy("upload")
+	policy := s.Task.LocalIngressPolicy("upload")
 	ingress, release := rate.ServerIngress.Acquire(policy)
 	defer release()
-	queueCapacity := 1024
-	if ingress != nil {
-		queueCapacity = 16
-	}
-	queueBytes := int64(max(queueCapacity*common.PoolSizeUdp, conn.MaxFramePayload))
 	buf := common.BufPool.Get()
 	defer common.BufPool.Put(buf)
 	for {
@@ -106,6 +101,12 @@ func (s *UdpModeServer) Serve() error {
 		if !ingress.AllowPacket(n) {
 			continue
 		}
+		limited := ingress.Limited()
+		queueCapacity := 1024
+		if limited {
+			queueCapacity = 16
+		}
+		queueBytes := int64(max(queueCapacity*common.PoolSizeUdp, conn.MaxFramePayload))
 		key := addr.String()
 		v, loaded := s.entries.Load(key)
 		if !loaded {
@@ -132,7 +133,7 @@ func (s *UdpModeServer) Serve() error {
 		}
 		ent := v.(*entry)
 		var expires time.Time
-		if ingress != nil {
+		if limited {
 			expires = time.Now().Add(200 * time.Millisecond)
 		}
 		ent.enqueue(buf[:n], expires, queueBytes)
@@ -200,7 +201,7 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 	}
 	isLocal := s.AllowLocalProxy && s.Task.Target.LocalProxy || s.Task.Client.Id < 0
 	link := conn.NewLink(common.CONN_UDP, s.Task.Target.TargetStr, s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, key, isLocal)
-	link.Ingress = s.Task.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(s.Task, link.LocalProxy || s.Task.Client.Id < 0)
 	clientConn, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
 	if err != nil {
 		logs.Trace("SendLinkInfo error: %v", err)

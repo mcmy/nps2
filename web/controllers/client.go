@@ -9,7 +9,6 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
-	"github.com/mcmy/nps2/lib/rate"
 	"github.com/mcmy/nps2/server"
 	"github.com/skip2/go-qrcode"
 )
@@ -155,7 +154,7 @@ func (s *ClientController) Edit() {
 				file.Blake2bVkeyIndex.Add(crypt.Blake2b(c.VerifyKey), c.Id)
 				c.Flow.FlowLimit = int64(s.GetIntNoErr("flow_limit"))
 				c.Flow.TimeLimit = common.GetTimeNoErrByStr(s.getEscapeString("time_limit"))
-				c.RateLimit = s.GetIntNoErr("rate_limit")
+				c.SetRateLimit(s.GetIntNoErr("rate_limit"))
 				c.MaxConn = s.GetIntNoErr("max_conn")
 				c.MaxTunnelNum = s.GetIntNoErr("max_tunnel")
 				if s.GetBoolNoErr("flow_reset") {
@@ -176,21 +175,6 @@ func (s *ClientController) Edit() {
 			c.WebTotpSecret = s.getEscapeString("web_totp_secret")
 			c.EnsureWebPassword()
 			c.ConfigConnAllow = s.GetBoolNoErr("config_conn_allow")
-			var limit int64
-			if c.RateLimit > 0 {
-				limit = int64(c.RateLimit) * 1024
-			} else {
-				limit = 0
-			}
-			if c.Rate == nil {
-				c.Rate = rate.NewRate(limit)
-				c.Rate.Start()
-			} else {
-				if c.Rate.Limit() != limit {
-					c.Rate.SetLimit(limit)
-				}
-				c.Rate.Start()
-			}
 
 			file.GetDb().JsonDb.StoreClientsToJsonFile()
 		}
@@ -226,29 +210,12 @@ func clearClientStatus(c *file.Client, name string) {
 	case "time_limit":
 		c.Flow.TimeLimit = common.GetTimeNoErrByStr("")
 	case "rate_limit":
-		c.RateLimit = 0
+		c.SetRateLimit(0)
 	case "conn_limit":
 		c.MaxConn = 0
 	case "tunnel_limit":
 		c.MaxTunnelNum = 0
 	}
-	var limit int64
-	if c.RateLimit > 0 {
-		limit = int64(c.RateLimit) * 1024
-	} else {
-		limit = 0
-	}
-	if c.Rate == nil {
-		c.Rate = rate.NewRate(limit)
-		c.Rate.Start()
-	} else {
-		if c.Rate.Limit() != limit {
-			c.Rate.ResetLimit(limit)
-		} else {
-			c.Rate.Start()
-		}
-	}
-	//return
 }
 
 func clearStatus(id int, name string) (err error) {

@@ -75,7 +75,7 @@ func (s *SecretServer) HandleSecret(src net.Conn) error {
 	}
 	localProxy = s.AllowLocalProxy && localProxy || s.Task.Client.Id < 0
 	link := conn.NewLink(connType, host, s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, c.Conn.RemoteAddr().String(), localProxy)
-	link.Ingress = s.Task.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(s.Task, link.LocalProxy || s.Task.Client.Id < 0)
 	target, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
 	if err != nil {
 		_ = c.Close()
@@ -100,7 +100,7 @@ func (s *SecretServer) HandleSecret(src net.Conn) error {
 	}
 
 	if connType == common.CONN_TCP {
-		c.Conn = rate.ServerIngress.Wrap(c.Conn, s.Task.IngressPolicy("upload"), false, false)
+		c.Conn = rate.ServerIngress.Wrap(c.Conn, s.Task.LocalIngressPolicy("upload"), false, false)
 	}
 	if localProxy {
 		isFramed := connType == common.CONN_UDP

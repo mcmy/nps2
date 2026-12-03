@@ -271,7 +271,7 @@ func (s *HttpServer) handleWebsocket(w http.ResponseWriter, r *http.Request, hos
 	logs.Info("%s websocket request, method %s, host %s, url %s, remote address %s, target %s", r.URL.Scheme, r.Method, r.Host, r.URL.Path, r.RemoteAddr, targetAddr)
 	isLocal := s.AllowLocalProxy && host.Target.LocalProxy || host.Client.Id < 0
 	link := conn.NewLink("tcp", targetAddr, host.Client.Cnf.Crypt, host.Client.Cnf.Compress, r.RemoteAddr, isLocal)
-	link.Ingress = host.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(host, link.LocalProxy || host.Client.Id < 0)
 	targetConn, err := s.Bridge.SendLinkInfo(host.Client.Id, link, nil)
 	if err != nil {
 		logs.Info("handleWebsocket: connection to target %s failed: %v", link.Host, err)
@@ -396,7 +396,7 @@ func (s *HttpServer) handleWebsocket(w http.ResponseWriter, r *http.Request, hos
 		return
 	}
 
-	clientConn = rate.ServerIngress.Wrap(clientConn, host.IngressPolicy("upload"), false, false)
+	clientConn = rate.ServerIngress.Wrap(clientConn, host.LocalIngressPolicy("upload"), false, false)
 	goroutine.Join(clientConn, netConn, []*file.Flow{host.Flow, host.Client.Flow}, s.Task, r.RemoteAddr)
 }
 
@@ -423,7 +423,7 @@ func (s *HttpServer) DialContext(ctx context.Context, network, addr string) (net
 	}
 	isLocal := s.AllowLocalProxy && h.Target.LocalProxy || h.Client.Id < 0
 	link := conn.NewLink("tcp", targetAddr, h.Client.Cnf.Crypt, h.Client.Cnf.Compress, remote, isLocal)
-	link.Ingress = h.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(h, link.LocalProxy || h.Client.Id < 0)
 	target, err := s.Bridge.SendLinkInfo(h.Client.Id, link, nil)
 	if err != nil {
 		logs.Info("DialContext: connection to host %d (target %s) failed: %v", h.Id, targetAddr, err)
@@ -448,7 +448,7 @@ func (s *HttpServer) DialContext(ctx context.Context, network, addr string) (net
 			_ = flowConn.SetWriteDeadline(time.Time{})
 		}
 	}
-	return rate.ServerIngress.Wrap(flowConn, h.IngressPolicy("upload"), true, false), nil
+	return rate.ServerIngress.Wrap(flowConn, h.LocalIngressPolicy("upload"), true, false), nil
 }
 
 func (s *HttpServer) DialTlsContext(ctx context.Context, network, addr string) (net.Conn, error) {

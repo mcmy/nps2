@@ -479,29 +479,19 @@ func (s *DbUtils) UpdateClient(t *Client) error {
 	if v, ok := s.JsonDb.Clients.Load(t.Id); ok {
 		c := v.(*Client)
 		Blake2bVkeyIndex.Remove(crypt.Blake2b(c.VerifyKey))
-		if t.Rate == nil {
-			t.Rate = c.Rate
+		if c != t {
+			c.Lock()
+			t.ingress = c.localIngressLocked()
+			if c.Rate != nil {
+				t.Rate = c.Rate
+			}
+			c.Unlock()
 		}
 	}
 
+	t.SetRateLimit(t.RateLimit)
 	s.JsonDb.Clients.Store(t.Id, t)
 	Blake2bVkeyIndex.Add(crypt.Blake2b(t.VerifyKey), t.Id)
-	var limit int64
-	if t.RateLimit > 0 {
-		limit = int64(t.RateLimit) * 1024
-	} else {
-		limit = 0
-	}
-	if t.Rate != nil {
-		if t.Rate.Limit() != limit {
-			t.Rate.ResetLimit(limit)
-		} else {
-			t.Rate.Start()
-		}
-	} else {
-		t.Rate = rate.NewRate(limit)
-		t.Rate.Start()
-	}
 	return nil
 }
 

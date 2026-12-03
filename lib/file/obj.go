@@ -55,6 +55,7 @@ type Config struct {
 }
 
 type Client struct {
+	ingress         *rate.LiveBudget
 	Cnf             *Config
 	Id              int        // id
 	VerifyKey       string     // verify key

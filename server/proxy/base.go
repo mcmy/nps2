@@ -102,6 +102,17 @@ func (s *BaseServer) CheckFlowAndConnNum(client *file.Client) error {
 	return nil
 }
 
+// DownloadIngress attaches a live budget only when NPS owns the target socket.
+func (s *BaseServer) DownloadIngress(policy interface {
+	IngressPolicy(string) []rate.Budget
+	LocalIngressPolicy(string) []rate.Budget
+}, local bool) []rate.Budget {
+	if local && s.Bridge.IsServer() {
+		return policy.LocalIngressPolicy("download")
+	}
+	return policy.IngressPolicy("download")
+}
+
 func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 	rb []byte, tp string, f func(), flows []*file.Flow, proxyProtocol int, localProxy bool, task *file.Tunnel) error {
 
@@ -119,7 +130,7 @@ func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 	}
 	isLocal := s.AllowLocalProxy && localProxy || client.Id < 0
 	link := conn.NewLink(tp, addr, client.Cnf.Crypt, client.Cnf.Compress, c.Conn.RemoteAddr().String(), isLocal)
-	link.Ingress = task.IngressPolicy("download")
+	link.Ingress = s.DownloadIngress(task, link.LocalProxy || client.Id < 0)
 	target, err := s.Bridge.SendLinkInfo(client.Id, link, s.Task)
 	if err != nil {
 		logs.Warn("get connection from client Id %d  error %v", client.Id, err)
@@ -131,7 +142,7 @@ func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 		f()
 	}
 	if tp == common.CONN_TCP {
-		policy := task.IngressPolicy("upload")
+		policy := task.LocalIngressPolicy("upload")
 		if !s.Bridge.IsServer() && link.Option.IngressAck {
 			policy = link.Ingress
 		}
