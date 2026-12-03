@@ -243,8 +243,14 @@ func (r *Rate) GetContext(ctx context.Context, size int64) error {
 }
 
 func (r *Rate) get(size int64, cancelCh <-chan struct{}) bool {
+	wait, stopCh := r.reserve(size)
+	return sleepNs(wait, stopCh, cancelCh)
+}
+
+// reserve charges size once and returns the delay before the bytes can be used.
+func (r *Rate) reserve(size int64) (int64, <-chan struct{}) {
 	if r == nil || size <= 0 || atomic.LoadInt32(&r.enabled) == 0 {
-		return true
+		return 0, nil
 	}
 
 	atomic.AddInt64(&r.bytesAcc, size)
@@ -254,7 +260,7 @@ func (r *Rate) get(size int64, cancelCh <-chan struct{}) bool {
 
 	rate := atomic.LoadInt64(&r.rate)
 	if rate <= 0 {
-		return true
+		return 0, nil
 	}
 
 	stopCh := (<-chan struct{})(nil)
@@ -277,13 +283,13 @@ func (r *Rate) get(size int64, cancelCh <-chan struct{}) bool {
 		if atomic.CompareAndSwapInt64(&r.tat, prev, next) {
 			wait := next - now
 			if wait > coalesceWaitNs {
-				return sleepNs(wait, stopCh, cancelCh)
+				return wait, stopCh
 			}
-			return true
+			return 0, nil
 		}
 
 		if atomic.LoadInt32(&r.enabled) == 0 {
-			return true
+			return 0, nil
 		}
 		now = r.nowNs()
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -112,6 +113,12 @@ type pacedConn struct {
 	cancel          func()
 	release         func()
 	writes, packets bool
+	deadlineMu      sync.Mutex
+	deadline        time.Time // deadline of the paced direction
+	changed         chan struct{}
+	readMu          sync.Mutex
+	pending         []byte
+	pendingErr      error
 }
 
 func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool) net.Conn {
@@ -128,14 +135,93 @@ func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool
 
 func (c *pacedConn) wait(n int) error {
 	for j, b := range c.ingress.buckets {
-		if err := b.GetContext(c.ctx, int64(n)); err != nil {
-			for _, paid := range c.ingress.buckets[:j] {
+		delay, stop := b.reserve(int64(n))
+		if err := c.waitReservation(time.Duration(delay), stop); err != nil {
+			for _, paid := range c.ingress.buckets[:j+1] {
 				paid.ReturnBucket(int64(n))
 			}
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *pacedConn) waitReservation(delay time.Duration, stop <-chan struct{}) error {
+	now := time.Now()
+	ready := now.Add(delay)
+	var timer *time.Timer
+	for {
+		c.deadlineMu.Lock()
+		deadline := c.deadline
+		if c.ctx.Err() != nil {
+			c.deadlineMu.Unlock()
+			return net.ErrClosed
+		}
+		if !deadline.IsZero() && !now.Before(deadline) {
+			c.deadlineMu.Unlock()
+			return os.ErrDeadlineExceeded
+		}
+		if !now.Before(ready) {
+			c.deadlineMu.Unlock()
+			return nil
+		}
+		if c.changed == nil {
+			c.changed = make(chan struct{})
+		}
+		changed := c.changed
+		c.deadlineMu.Unlock()
+
+		wake := ready
+		if !deadline.IsZero() && deadline.Before(wake) {
+			wake = deadline
+		}
+		if timer == nil {
+			timer = time.NewTimer(time.Until(wake))
+			defer timer.Stop()
+		} else {
+			timer.Reset(time.Until(wake))
+		}
+		select {
+		case <-timer.C:
+		case <-changed:
+		case <-c.ctx.Done():
+		case <-stop:
+			ready = time.Time{}
+		}
+		now = time.Now()
+	}
+}
+
+func (c *pacedConn) setDeadline(t time.Time, set func(time.Time) error) error {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	if err := set(t); err != nil {
+		return err
+	}
+	c.deadline = t
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
+	return nil
+}
+
+func (c *pacedConn) SetDeadline(t time.Time) error {
+	return c.setDeadline(t, c.Conn.SetDeadline)
+}
+
+func (c *pacedConn) SetReadDeadline(t time.Time) error {
+	if c.writes {
+		return c.Conn.SetReadDeadline(t)
+	}
+	return c.setDeadline(t, c.Conn.SetReadDeadline)
+}
+
+func (c *pacedConn) SetWriteDeadline(t time.Time) error {
+	if !c.writes {
+		return c.Conn.SetWriteDeadline(t)
+	}
+	return c.setDeadline(t, c.Conn.SetWriteDeadline)
 }
 
 func (c *pacedConn) Read(p []byte) (int, error) {
@@ -150,9 +236,29 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 			}
 		}
 	}
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if len(c.pending) > 0 {
+		n := min(len(p), len(c.pending))
+		if err := c.wait(n); err != nil {
+			return 0, err
+		}
+		copy(p, c.pending[:n])
+		c.pending = c.pending[n:]
+		if len(c.pending) > 0 {
+			return n, nil
+		}
+		err := c.pendingErr
+		c.pending, c.pendingErr = nil, nil
+		return n, err
+	}
 	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunk)])
 	if n > 0 {
 		if waitErr := c.wait(n); waitErr != nil {
+			if errors.Is(waitErr, os.ErrDeadlineExceeded) {
+				c.pending = append([]byte(nil), p[:n]...)
+				c.pendingErr = err
+			}
 			return 0, waitErr
 		}
 	}
@@ -169,6 +275,11 @@ func (c *pacedConn) Write(p []byte) (int, error) {
 			return total, err
 		}
 		n, err := c.Conn.Write(chunk)
+		if unused := len(chunk) - n; unused > 0 {
+			for _, b := range c.ingress.buckets {
+				b.ReturnBucket(int64(unused))
+			}
+		}
 		total += n
 		if err != nil {
 			return total, err
