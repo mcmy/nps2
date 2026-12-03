@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bytes"
+	"html"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -27,15 +29,15 @@ func (s *ManagementController) Index() {
 		s.CustomAbort(http.StatusNotFound, "management UI is not installed")
 		return
 	}
-	base := strings.TrimRight(beego.AppConfig.DefaultString("web_base_url", ""), "/")
+	base := html.EscapeString(webbase.URL)
 	cacheVersion := server.GetVersion()
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.css`), []byte(`/static/app/assets/app.css?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.js`), []byte(`/static/app/assets/app.js?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/client.js`), []byte(`/static/app/assets/client.js?v=`+cacheVersion))
-	body = bytes.ReplaceAll(body, []byte("__NPS_BASE__"), []byte(base))
-	if base != "" {
-		body = bytes.ReplaceAll(body, []byte(`"/static/app/`), []byte(`"`+base+`/static/app/`))
-	}
+	body = []byte(strings.NewReplacer(
+		"__NPS_BASE__", base,
+		`"/static/app/`, `"`+base+`/static/app/`,
+	).Replace(string(body)))
 	s.Ctx.Output.ContentType("text/html")
 	s.Ctx.Output.Body(body)
 }
@@ -46,7 +48,7 @@ func (s *ManagementController) Meta() {
 	nonce := crypt.GetRandomString(16)
 	s.SetSession("login_nonce", nonce)
 	publicKey, _ := crypt.GetRSAPublicKeyPEM()
-	base := strings.TrimRight(beego.AppConfig.DefaultString("web_base_url", ""), "/")
+	base := webbase.URL
 	basePath := func(path string) string { return base + path }
 	// Publish the legacy controller surface in the action catalog consumed by
 	// the migrated UI. The handlers remain responsible for the existing

@@ -13,6 +13,7 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 	"github.com/mcmy/nps2/server/connection"
 )
@@ -24,7 +25,7 @@ type BaseController struct {
 }
 
 func (s *BaseController) Prepare() {
-	s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+	s.Data["web_base_url"] = webbase.URL
 	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	controllerName, actionName := s.GetControllerAndAction()
 	s.controllerName = strings.ToLower(controllerName[0 : len(controllerName)-10])
@@ -39,7 +40,7 @@ func (s *BaseController) Prepare() {
 	timeNowUnix := common.TimeNow().Unix()
 	if !isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
 		if s.GetSession("auth") != true {
-			s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
+			s.Redirect(webbase.URL+"/login/index", 302)
 			s.StopRun()
 			return
 		}
@@ -92,7 +93,7 @@ func isValidAuthKey(configKey, md5Key string, timestamp int, nowUnix int64) bool
 }
 
 func (s *BaseController) display(tpl ...string) {
-	s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+	s.Data["web_base_url"] = webbase.URL
 	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["version"] = server.GetVersion()
 	s.Data["year"] = server.GetCurrentYear()
@@ -154,7 +155,7 @@ func (s *BaseController) display(tpl ...string) {
 }
 
 func (s *BaseController) error() {
-	s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+	s.Data["web_base_url"] = webbase.URL
 	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["version"] = server.GetVersion()
 	s.Data["year"] = server.GetCurrentYear()

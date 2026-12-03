@@ -4,6 +4,7 @@ import (
 	"html/template"
 
 	beego "github.com/beego/beego/v2/server/web"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -12,7 +13,7 @@ type IndexController struct {
 }
 
 func (s *IndexController) Index() {
-	s.Data["web_base_url"] = beego.AppConfig.DefaultString("web_base_url", "")
+	s.Data["web_base_url"] = webbase.URL
 	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["data"] = server.GetDashboardData(true)
 	s.SetInfo("dashboard")

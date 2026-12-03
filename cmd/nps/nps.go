@@ -286,7 +286,9 @@ func (p *nps) run() error {
 }
 
 func run() {
-	routers.Init()
+	if err := routers.Init(); err != nil {
+		log.Fatal(err)
+	}
 	task := &file.Tunnel{
 		Mode: "webServer",
 	}

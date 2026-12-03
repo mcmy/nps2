@@ -8,6 +8,7 @@ import (
 
 	beego "github.com/beego/beego/v2/server/web"
 	"github.com/beego/beego/v2/server/web/session"
+	"github.com/mcmy/nps2/lib/webbase"
 )
 
 func TestManagementRouteStartsSession(t *testing.T) {
@@ -21,10 +22,14 @@ func TestManagementRouteStartsSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			previousApp, previousSession := beego.BeeApp, beego.GlobalSessions
 			previousBase := beego.AppConfig.DefaultString("web_base_url", "")
+			previousURL := webbase.URL
 			previousOn, previous404 := beego.BConfig.WebConfig.Session.SessionOn, beego.ErrorMaps["404"]
 			t.Cleanup(func() {
 				beego.BeeApp, beego.GlobalSessions = previousApp, previousSession
 				if err := beego.AppConfig.Set("web_base_url", previousBase); err != nil {
+					t.Error(err)
+				}
+				if err := webbase.Configure(previousURL); err != nil {
 					t.Error(err)
 				}
 				beego.BConfig.WebConfig.Session.SessionOn = previousOn
@@ -48,7 +53,9 @@ func TestManagementRouteStartsSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			beego.GlobalSessions = manager
-			Init()
+			if err := Init(); err != nil {
+				t.Fatal(err)
+			}
 			beego.BeeApp.Handlers.Init()
 
 			request := httptest.NewRequest(http.MethodGet, tc.base+"/management/meta", nil)
