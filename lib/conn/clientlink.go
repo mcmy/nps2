@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/mcmy/nps2/lib/rate"
 	"io"
 	"net"
 	"runtime"
@@ -30,6 +31,7 @@ const (
 )
 
 type ClientLinkListener struct {
+	Ingress  []rate.Budget `json:",omitempty"`
 	Token    string
 	IP       string
 	Port     int
@@ -38,6 +40,7 @@ type ClientLinkListener struct {
 }
 
 type ClientLinkTarget struct {
+	Ingress []rate.Budget `json:",omitempty"`
 	Port    int
 	Network string
 	Crypt   bool

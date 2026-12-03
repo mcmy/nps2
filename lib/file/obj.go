@@ -186,6 +186,7 @@ func (s *Client) EnsureWebPassword() {
 }
 
 type Tunnel struct {
+	ingressHost    *Host
 	TargetClientId int    `json:",omitempty"`
 	TargetPort     int    `json:",omitempty"`
 	LinkProtocol   string `json:",omitempty"`
@@ -450,6 +451,7 @@ func (t *Tunnel) AllowsDestination(addr string) bool {
 
 func NewTunnelByHost(host *Host, port int) *Tunnel {
 	t := &Tunnel{
+		ingressHost:  host,
 		ServerIp:     "0.0.0.0",
 		Port:         port,
 		Mode:         "tcp",

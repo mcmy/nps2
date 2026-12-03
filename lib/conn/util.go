@@ -78,6 +78,10 @@ func IsTimeout(err error) bool {
 }
 
 func HandleUdp5(ctx context.Context, serverConn net.Conn, timeout time.Duration, localIP string) {
+	HandleUdp5Limited(ctx, serverConn, timeout, localIP, nil)
+}
+
+func HandleUdp5Limited(ctx context.Context, serverConn net.Conn, timeout time.Duration, localIP string, ingress *rate.Ingress) {
 	// Wrap the TCP tunnel with timeout and framed I/O.
 	defer func() { _ = serverConn.Close() }()
 	timeoutConn := NewTimeoutConn(serverConn, timeout)
@@ -98,8 +102,8 @@ func HandleUdp5(ctx context.Context, serverConn net.Conn, timeout time.Duration,
 	// Internet -> tunnel: read UDP responses, encode to SOCKS5-UDP, send through tunnel.
 	go func() {
 		defer cancel()
-		buf := common.BufPoolUdp.Get()
-		defer common.BufPoolUdp.Put(buf)
+		buf := common.BufPool.Get()
+		defer common.BufPool.Put(buf)
 
 		for {
 			select {
@@ -122,10 +126,16 @@ func HandleUdp5(ctx context.Context, serverConn net.Conn, timeout time.Duration,
 				return
 			}
 
+			if !ingress.AllowPacket(n) {
+				continue
+			}
 			// Build a standard SOCKS5-UDP packet: RSV(2)=0, FRAG=0, ATYP+ADDR+PORT + DATA.
 			hdr := common.NewUDPHeader(0, 0, common.ToSocksAddr(rAddr))
 			dgram := common.NewUDPDatagram(hdr, buf[:n])
 			if err := dgram.Write(framed); err != nil {
+				if errors.Is(err, ErrFrameTooLarge) {
+					continue
+				}
 				logs.Debug("write data to tunnel error %v", err)
 				return
 			}
@@ -169,6 +179,9 @@ func HandleUdp5(ctx context.Context, serverConn net.Conn, timeout time.Duration,
 			continue
 		}
 		if _, err := local.WriteTo(dgram.Data, rAddr); err != nil {
+			if common.IsMessageTooLong(err) {
+				continue
+			}
 			if IsTimeout(err) {
 				logs.Debug("temporary UDP write error to %v, retrying: %v", rAddr, err)
 				continue
@@ -227,7 +240,9 @@ func CopyWaitGroup(conn1, conn2 net.Conn, crypt bool, snappy bool, rate *rate.Ra
 	}
 	wg := new(sync.WaitGroup)
 	wg.Add(1)
-	err := goroutine.CopyConnsPool.Invoke(goroutine.NewConns(connHandle, conn2, flows, wg, task))
+	conns := goroutine.NewConns(connHandle, conn2, flows, wg, task)
+	conns.Datagrams = isFramed
+	err := goroutine.CopyConnsPool.Invoke(conns)
 	if err != nil {
 		logs.Error("CopyConnsPool.Invoke failed: %v", err)
 		wg.Done()

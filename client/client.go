@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"github.com/mcmy/nps2/lib/rate"
 	"net"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 )
 
 type TRPClient struct {
+	ingress        rate.IngressRegistry
 	svrAddr        string
 	bridgeConnType string
 	proxyUrl       string
@@ -423,11 +425,17 @@ func (s *TRPClient) handleChan(src net.Conn, bridgeStream bool) {
 	//socks5 udp
 	if lk.ConnType == "udp5" {
 		logs.Trace("new %s connection of udp5, remote address:%s", lk.ConnType, lk.RemoteAddr)
+		localIP := ""
 		if LocalIPForward {
-			conn.HandleUdp5(s.ctx, src, lk.Option.Timeout, s.localIP)
-		} else {
-			conn.HandleUdp5(s.ctx, src, lk.Option.Timeout, "")
+			localIP = s.localIP
 		}
+		var budgets []rate.Budget
+		if bridgeStream {
+			budgets = lk.Ingress
+		}
+		i, release := s.ingress.Acquire(budgets)
+		defer release()
+		conn.HandleUdp5Limited(s.ctx, src, lk.Option.Timeout, localIP, i)
 		return
 	}
 	//file mode
@@ -441,7 +449,7 @@ func (s *TRPClient) handleChan(src net.Conn, bridgeStream bool) {
 		}
 		rwc := conn.GetConn(src, lk.Crypt, lk.Compress, nil, false, false)
 		c := conn.WrapConn(rwc, src)
-		vl.ServeVirtual(c)
+		vl.ServeVirtual(s.ingress.Wrap(c, lk.Ingress, true, false))
 		return
 	}
 	//host for target processing
@@ -470,7 +478,9 @@ func (s *TRPClient) handleChan(src net.Conn, bridgeStream bool) {
 	} else {
 		logs.Trace("new %s connection with the goal of %s, remote address:%s", lk.ConnType, lk.Host, lk.RemoteAddr)
 		isFramed := lk.ConnType == "udp" && Ver > 6
-		//logs.Debug("%t", isFramed)
+		if bridgeStream {
+			targetConn = s.ingress.Wrap(targetConn, lk.Ingress, false, lk.ConnType == "udp")
+		}
 		conn.CopyWaitGroup(src, targetConn, lk.Crypt, lk.Compress, nil, nil, false, 0, nil, nil, false, isFramed)
 	}
 }

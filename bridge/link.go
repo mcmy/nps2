@@ -14,6 +14,7 @@ import (
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/mux"
+	"github.com/mcmy/nps2/lib/rate"
 	"github.com/mcmy/nps2/lib/version"
 	"github.com/mcmy/nps2/server/tool"
 	"github.com/quic-go/quic-go"
@@ -39,9 +40,18 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 
 	// if the proxy type is local
 	if link.LocalProxy || clientId < 0 {
+		defer func() {
+			if target != nil && err == nil && link.ConnType != "udp5" {
+				target = rate.ServerIngress.Wrap(target, link.Ingress, false, link.ConnType == common.CONN_UDP)
+			}
+		}()
 		if link.ConnType == "udp5" {
 			serverSide, handlerSide := net.Pipe()
-			go conn.HandleUdp5(context.Background(), handlerSide, link.Option.Timeout, "")
+			i, release := rate.ServerIngress.Acquire(link.Ingress)
+			go func() {
+				defer release()
+				conn.HandleUdp5Limited(context.Background(), handlerSide, link.Option.Timeout, "", i)
+			}()
 			return serverSide, nil
 		}
 		raw := strings.TrimSpace(link.Host)

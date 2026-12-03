@@ -239,16 +239,20 @@ func (b *P2pBridge) sendViaSecret(link *conn.Link) (net.Conn, error) {
 		_ = sc.Close()
 		return nil, err
 	}
+	link.Option.NeedAck = true
+	link.Option.IngressAck = true
 	if _, err := conn.NewConn(sc).SendInfo(link, ""); err != nil {
 		_ = sc.Close()
 		logs.Trace("Secret SendInfo failed, retrying: %v", err)
 		return nil, err
 	}
 	if link.Option.NeedAck {
-		if err := conn.ReadACK(sc, b.timeout); err != nil {
+		if policy, err := conn.ReadIngressACK(sc, b.timeout); err != nil {
 			_ = sc.Close()
 			logs.Trace("Secret ReadACK failed, retrying: %v", err)
 			return nil, err
+		} else {
+			link.Ingress = policy
 		}
 	}
 	return sc, nil

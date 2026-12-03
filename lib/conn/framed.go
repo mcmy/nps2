@@ -34,29 +34,16 @@ func (fc *FramedConn) Read(p []byte) (int, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	if n > MaxFramePayload {
-		return 0, ErrFrameTooLarge
-	}
-
-	if len(p) >= n {
-		_, err := io.ReadFull(fc.Conn, p[:n])
-		return n, err
-	}
-
-	read := 0
-	if len(p) > 0 {
-		if _, err := io.ReadFull(fc.Conn, p[:]); err != nil {
+	if len(p) < n {
+		if _, err := io.CopyN(io.Discard, fc.Conn, int64(n)); err != nil {
 			return 0, err
 		}
-		read = len(p)
+		return 0, io.ErrShortBuffer
 	}
-	remain := n - read
-	if remain > 0 {
-		if _, err := io.CopyN(io.Discard, fc.Conn, int64(remain)); err != nil {
-			return read, err
-		}
+	if _, err := io.ReadFull(fc.Conn, p[:n]); err != nil {
+		return 0, err
 	}
-	return read, nil
+	return n, nil
 }
 
 func (fc *FramedConn) Write(p []byte) (int, error) {
@@ -65,7 +52,7 @@ func (fc *FramedConn) Write(p []byte) (int, error) {
 
 	send := len(p)
 	if send > MaxFramePayload {
-		send = MaxFramePayload
+		return 0, ErrFrameTooLarge
 	}
 
 	var hdr [2]byte

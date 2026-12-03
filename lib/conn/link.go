@@ -1,6 +1,7 @@
 package conn
 
 import (
+	"github.com/mcmy/nps2/lib/rate"
 	"time"
 )
 
@@ -21,9 +22,10 @@ func NewSecret(p string, conn *Conn) *Secret {
 }
 
 type Link struct {
-	ConnType   string //连接类型
-	Host       string //目标
-	Crypt      bool   //加密
+	Ingress    []rate.Budget `json:",omitempty"`
+	ConnType   string        //连接类型
+	Host       string        //目标
+	Crypt      bool          //加密
 	Compress   bool
 	LocalProxy bool
 	RemoteAddr string
@@ -33,8 +35,9 @@ type Link struct {
 type Option func(*Options)
 
 type Options struct {
-	Timeout time.Duration
-	NeedAck bool
+	IngressAck bool `json:",omitempty"`
+	Timeout    time.Duration
+	NeedAck    bool
 }
 
 var defaultTimeOut = time.Second * 5

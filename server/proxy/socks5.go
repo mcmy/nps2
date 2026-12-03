@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/mcmy/nps2/lib/rate"
 	"io"
 	"net"
 	"strconv"
@@ -320,6 +321,7 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 
 	// Create a tunnel link to npc; pass SOCKS5 UDP frames as-is.
 	link := conn.NewLink("udp5", "", s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, c.RemoteAddr().String(), s.AllowLocalProxy && s.Task.Target.LocalProxy)
+	link.Ingress = s.Task.IngressPolicy("download")
 	link.Option.Timeout = 180 * time.Second
 
 	target, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
@@ -330,13 +332,16 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 	defer func() { _ = target.Close() }()
 	timeoutConn := conn.NewTimeoutConn(target, link.Option.Timeout)
 	defer func() { _ = timeoutConn.Close() }()
-	flowConn := conn.NewFlowConn(timeoutConn, s.Task.Flow, s.Task.Client.Flow)
+	limited := rate.NewDirectionalRateConn(rate.NewRateConn(timeoutConn, s.Task.Client.Rate), s.Task.RateIn, s.Task.RateOut)
+	flowConn := conn.NewFlowConn(limited, s.Task.Flow, s.Task.Client.Flow)
 	framed := conn.WrapFramed(flowConn)
 
 	// First-UDP IP locking: set on first datagram we receive, then only accept same IP.
 	var firstUDPIP net.IP
 	var clientAddr atomic.Pointer[net.UDPAddr]
 
+	ingress, release := rate.ServerIngress.Acquire(s.Task.IngressPolicy("upload"))
+	defer release()
 	// Local UDP -> tunnel
 	go func() {
 		b := common.BufPool.Get()
@@ -374,6 +379,9 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 				logs.Debug("udp datagram too large: %d > %d (drop)", n, conn.MaxFramePayload)
 				continue
 			}
+			if !ingress.AllowPacket(n) {
+				continue
+			}
 			if _, err := framed.Write(b[:n]); err != nil {
 				logs.Debug("write udp frame to tunnel error %v", err)
 				_ = c.Close()
@@ -398,6 +406,9 @@ func (s *TunnelModeServer) handleUDP(c net.Conn) {
 			}
 			if addr := clientAddr.Load(); addr != nil {
 				if _, err := reply.WriteTo(b[:n], addr); err != nil {
+					if common.IsMessageTooLong(err) {
+						continue
+					}
 					logs.Warn("write data to user %v", err)
 					_ = c.Close()
 					_ = flowConn.Close()

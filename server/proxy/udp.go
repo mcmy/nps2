@@ -5,6 +5,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mcmy/nps2/lib/common"
@@ -15,16 +16,16 @@ import (
 )
 
 type packet struct {
-	buf []byte
-	n   int
+	expires time.Time
+	buf     []byte
 }
 
 type entry struct {
-	ch     chan packet
-	conn   net.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
+	ch          chan packet
+	conn        net.Conn
+	ctx         context.Context
+	cancel      context.CancelFunc
+	queuedBytes atomic.Int64
 }
 
 type UdpModeServer struct {
@@ -76,11 +77,19 @@ func (s *UdpModeServer) Serve() error {
 	if closed || listener == nil {
 		return net.ErrClosed
 	}
+	policy := s.Task.IngressPolicy("upload")
+	ingress, release := rate.ServerIngress.Acquire(policy)
+	defer release()
+	queueCapacity := 1024
+	if ingress != nil {
+		queueCapacity = 16
+	}
+	queueBytes := int64(max(queueCapacity*common.PoolSizeUdp, conn.MaxFramePayload))
+	buf := common.BufPool.Get()
+	defer common.BufPool.Put(buf)
 	for {
-		buf := common.BufPoolUdp.Get()
 		n, addr, err := listener.ReadFromUDP(buf)
 		if err != nil {
-			common.BufPoolUdp.Put(buf)
 			if strings.Contains(err.Error(), "use of closed network connection") {
 				break
 			}
@@ -89,18 +98,24 @@ func (s *UdpModeServer) Serve() error {
 
 		// IP blacklist check
 		if s.Bridge.IsServer() && IsIPBlacklisted(addr.String(), s.Task.Client) {
-			common.BufPoolUdp.Put(buf)
 			continue
 		}
 
 		//logs.Trace("New udp packet from client %d: %v", s.Task.Client.Id, addr)
+		if !ingress.AllowPacket(n) {
+			continue
+		}
+		var expires time.Time
+		if ingress != nil {
+			expires = time.Now().Add(200 * time.Millisecond)
+		}
 		key := addr.String()
 		v, loaded := s.entries.Load(key)
 		if !loaded {
 			logs.Trace("New udp packet from client %d: %v", s.Task.Client.Id, addr)
 			ctx, cancel := context.WithCancel(context.Background())
 			ent := &entry{
-				ch:     make(chan packet, 1024),
+				ch:     make(chan packet, queueCapacity),
 				ctx:    ctx,
 				cancel: cancel,
 			}
@@ -110,16 +125,27 @@ func (s *UdpModeServer) Serve() error {
 		}
 		ent := v.(*entry)
 
-		select {
-		case <-ent.ctx.Done():
-			common.BufPoolUdp.Put(buf)
-		case ent.ch <- packet{buf: buf, n: n}:
-		default:
-			common.BufPoolUdp.Put(buf)
-		}
+		ent.enqueue(buf[:n], expires, queueBytes)
 	}
 
 	return nil
+}
+
+// Serve is the sole producer. Charge the retained buffer capacity until dequeue.
+func (ent *entry) enqueue(data []byte, expires time.Time, budget int64) {
+	size := max(len(data), common.PoolSizeUdp)
+	if ent.ctx.Err() != nil || len(ent.ch) == cap(ent.ch) || ent.queuedBytes.Load()+int64(size) > budget {
+		return
+	}
+	var buf []byte
+	if size == common.PoolSizeUdp {
+		buf = common.BufPoolUdp.Get()[:len(data)]
+	} else {
+		buf = make([]byte, len(data))
+	}
+	copy(buf, data)
+	ent.queuedBytes.Add(int64(cap(buf)))
+	ent.ch <- packet{buf: buf, expires: expires}
 }
 
 func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
@@ -155,6 +181,7 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 	}
 	isLocal := s.AllowLocalProxy && s.Task.Target.LocalProxy || s.Task.Client.Id < 0
 	link := conn.NewLink(common.CONN_UDP, s.Task.Target.TargetStr, s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, key, isLocal)
+	link.Ingress = s.Task.IngressPolicy("download")
 	clientConn, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
 	if err != nil {
 		logs.Trace("SendLinkInfo error: %v", err)
@@ -170,8 +197,8 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 	}
 
 	go func() {
-		buf := common.BufPoolUdp.Get()
-		defer common.BufPoolUdp.Put(buf)
+		buf := common.BufPool.Get()
+		defer common.BufPool.Put(buf)
 
 		for {
 			select {
@@ -188,6 +215,9 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 				return
 			}
 			if _, err := s.listener.WriteTo(buf[:nr], addr); err != nil {
+				if common.IsMessageTooLong(err) {
+					continue
+				}
 				logs.Warn("error writing back to client: %v", err)
 				ent.cancel()
 				return
@@ -195,6 +225,10 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 		}
 	}()
 
+	var header []byte
+	if s.Task.Target.ProxyProtocol != 0 {
+		header = conn.BuildProxyProtocolHeaderByAddr(addr, &net.UDPAddr{Port: s.Task.Port}, s.Task.Target.ProxyProtocol)
+	}
 	for {
 		select {
 		case <-ent.ctx.Done():
@@ -203,26 +237,29 @@ func (s *UdpModeServer) clientWorker(addr *net.UDPAddr, ent *entry) {
 			if !ok {
 				return
 			}
-			data := pkt.buf[:pkt.n]
-			ent.once.Do(func() {
-				if s.Task.Target.ProxyProtocol != 0 {
-					hdr := conn.BuildProxyProtocolHeaderByAddr(addr, &net.UDPAddr{Port: s.Task.Port}, s.Task.Target.ProxyProtocol)
-					hdrLen := len(hdr)
-					if hdrLen > 0 {
-						mergeBuf := make([]byte, hdrLen+len(data))
-						copy(mergeBuf, hdr)
-						copy(mergeBuf[hdrLen:], data)
-						data = mergeBuf
-					}
-				}
-			})
-
-			if _, err := ent.conn.Write(data); err != nil {
+			ent.queuedBytes.Add(-int64(cap(pkt.buf)))
+			if !pkt.expires.IsZero() && time.Now().After(pkt.expires) {
 				common.BufPoolUdp.Put(pkt.buf)
+				continue
+			}
+			data := pkt.buf
+			if len(header) != 0 {
+				if len(header)+len(data) > conn.MaxFramePayload {
+					common.BufPoolUdp.Put(pkt.buf)
+					continue
+				}
+				data = append(header, data...)
+			}
+			_, err := ent.conn.Write(data)
+			common.BufPoolUdp.Put(pkt.buf)
+			if common.IsMessageTooLong(err) {
+				continue
+			}
+			if err != nil {
 				ent.cancel()
 				return
 			}
-			common.BufPoolUdp.Put(pkt.buf)
+			header = nil
 		}
 	}
 }

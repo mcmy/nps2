@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"errors"
+	"github.com/mcmy/nps2/lib/rate"
 	"net"
 	"net/http"
 	"net/netip"
@@ -118,6 +119,7 @@ func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 	}
 	isLocal := s.AllowLocalProxy && localProxy || client.Id < 0
 	link := conn.NewLink(tp, addr, client.Cnf.Crypt, client.Cnf.Compress, c.Conn.RemoteAddr().String(), isLocal)
+	link.Ingress = task.IngressPolicy("download")
 	target, err := s.Bridge.SendLinkInfo(client.Id, link, s.Task)
 	if err != nil {
 		logs.Warn("get connection from client Id %d  error %v", client.Id, err)
@@ -127,6 +129,13 @@ func (s *BaseServer) DealClient(c *conn.Conn, client *file.Client, addr string,
 
 	if f != nil {
 		f()
+	}
+	if tp == common.CONN_TCP {
+		policy := task.IngressPolicy("upload")
+		if !s.Bridge.IsServer() && link.Option.IngressAck {
+			policy = link.Ingress
+		}
+		c.Conn = rate.ServerIngress.Wrap(c.Conn, policy, false, false)
 	}
 	isFramed := tp == common.CONN_UDP
 	conn.CopyWaitGroup(target, c.Conn, link.Crypt, link.Compress, client.Rate, flows, true, proxyProtocol, rb, task, isLocal, isFramed)

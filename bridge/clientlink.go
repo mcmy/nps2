@@ -200,6 +200,10 @@ func (s *Bridge) RunClientLink(ctx context.Context, t *file.Tunnel, ready func()
 	if err != nil {
 		return err
 	}
+	targetClient, err := file.GetDb().GetClient(t.TargetClientId)
+	if err != nil {
+		return err
+	}
 	var token [32]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return err
@@ -218,6 +222,7 @@ func (s *Bridge) RunClientLink(ctx context.Context, t *file.Tunnel, ready func()
 			Token:    hex.EncodeToString(token[:]),
 			IP:       t.ServerIp,
 			Port:     t.Port,
+			Ingress:  t.ClientLinkIngress(targetClient),
 			Protocol: t.LinkProtocol,
 			Crypt:    t.LinkCrypt,
 		},
@@ -305,6 +310,7 @@ func (s *Bridge) DialClientLinkTarget(ctx context.Context, t *file.Tunnel, netwo
 	defer stop()
 
 	target, err := dialClientLinkTarget(setup, raw, session.key, conn.ClientLinkTarget{
+		Ingress: lease.listener.Ingress,
 		Port:    lease.targetPort,
 		Network: network,
 		Crypt:   lease.listener.Crypt,

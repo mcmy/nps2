@@ -65,6 +65,7 @@ func (s *TRPClient) dialClientLink(raw net.Conn, auth *conn.ClientLinkAuth, requ
 	}
 	finish()
 	defer data.Close()
+	target = s.ingress.Wrap(target, request.Ingress, false, request.Network == common.CONN_UDP)
 	relayClientLink(s.ctx, data, target, request.Network)
 }
 
@@ -181,6 +182,7 @@ func (s *TRPClient) serveClientLinkTCP(ctx context.Context, listener net.Listene
 				return
 			}
 			defer data.Close()
+			source = s.ingress.Wrap(source, request.Ingress, false, false)
 			relayClientLink(ctx, source, data, common.CONN_TCP)
 		}()
 	}
@@ -192,9 +194,15 @@ const (
 	clientLinkUDPQueuedBytes  = 4 << 20
 )
 
+type clientLinkPacket struct {
+	data    []byte
+	expires time.Time
+}
+
 type clientLinkUDPSession struct {
 	source  netip.AddrPort
-	packets chan []byte
+	packets chan clientLinkPacket
+	limited bool
 	mu      sync.Mutex
 	closed  bool
 }
@@ -209,7 +217,11 @@ func (s *clientLinkUDPSession) enqueue(packet []byte, queued *atomic.Int64) {
 		queued.Add(-int64(len(packet)))
 		return
 	}
-	s.packets <- append([]byte(nil), packet...)
+	p := clientLinkPacket{data: append([]byte(nil), packet...)}
+	if s.limited {
+		p.expires = time.Now().Add(200 * time.Millisecond)
+	}
+	s.packets <- p
 }
 
 func (s *clientLinkUDPSession) close(queued *atomic.Int64) {
@@ -218,11 +230,13 @@ func (s *clientLinkUDPSession) close(queued *atomic.Int64) {
 	s.closed = true
 	close(s.packets)
 	for packet := range s.packets {
-		queued.Add(-int64(len(packet)))
+		queued.Add(-int64(len(packet.data)))
 	}
 }
 
 func (s *TRPClient) serveClientLinkUDP(ctx context.Context, socket *net.UDPConn, request conn.ClientLinkListener) {
+	ingress, release := s.ingress.Acquire(request.Ingress)
+	defer release()
 	var sessions sync.Map
 	var queued atomic.Int64
 	active := make(chan struct{}, clientLinkUDPSessionLimit)
@@ -234,6 +248,9 @@ func (s *TRPClient) serveClientLinkUDP(ctx context.Context, socket *net.UDPConn,
 		if err != nil {
 			return
 		}
+		if !ingress.AllowPacket(n) {
+			continue
+		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 		value, ok := sessions.Load(source)
 		if !ok {
@@ -242,7 +259,7 @@ func (s *TRPClient) serveClientLinkUDP(ctx context.Context, socket *net.UDPConn,
 			default:
 				continue
 			}
-			session := &clientLinkUDPSession{source: source, packets: make(chan []byte, clientLinkUDPQueue)}
+			session := &clientLinkUDPSession{source: source, limited: ingress != nil, packets: make(chan clientLinkPacket, clientLinkUDPQueue)}
 			sessions.Store(source, session)
 			value = session
 			go func() {
@@ -289,8 +306,11 @@ func (s *TRPClient) forwardClientLinkUDP(ctx context.Context, socket *net.UDPCon
 		case <-done:
 			return
 		case packet := <-session.packets:
-			_, err := data.Write(packet)
-			queued.Add(-int64(len(packet)))
+			queued.Add(-int64(len(packet.data)))
+			if !packet.expires.IsZero() && time.Now().After(packet.expires) {
+				continue
+			}
+			_, err := data.Write(packet.data)
 			if err != nil {
 				return
 			}

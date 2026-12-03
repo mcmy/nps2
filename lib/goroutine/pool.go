@@ -16,26 +16,28 @@ import (
 )
 
 type connGroup struct {
-	src     io.ReadWriteCloser
-	dst     io.ReadWriteCloser
-	wg      *sync.WaitGroup
-	n       *int64
-	flows   []*file.Flow
-	task    *file.Tunnel
-	limiter *rate.Rate
-	remote  string
+	src       io.ReadWriteCloser
+	dst       io.ReadWriteCloser
+	wg        *sync.WaitGroup
+	n         *int64
+	flows     []*file.Flow
+	task      *file.Tunnel
+	limiter   *rate.Rate
+	remote    string
+	datagrams bool
 }
 
-func newConnGroup(dst, src io.ReadWriteCloser, wg *sync.WaitGroup, n *int64, flows []*file.Flow, task *file.Tunnel, limiter *rate.Rate, remote string) connGroup {
+func newConnGroup(dst, src io.ReadWriteCloser, wg *sync.WaitGroup, n *int64, flows []*file.Flow, task *file.Tunnel, limiter *rate.Rate, remote string, datagrams bool) connGroup {
 	return connGroup{
-		src:     src,
-		dst:     dst,
-		wg:      wg,
-		n:       n,
-		flows:   flows,
-		task:    task,
-		limiter: limiter,
-		remote:  remote,
+		src:       src,
+		dst:       dst,
+		wg:        wg,
+		n:         n,
+		flows:     flows,
+		task:      task,
+		limiter:   limiter,
+		remote:    remote,
+		datagrams: datagrams,
 	}
 }
 
@@ -44,15 +46,25 @@ func CopyBuffer(dst io.Writer, src io.Reader, flows []*file.Flow, task *file.Tun
 }
 
 func CopyBufferWithRate(dst io.Writer, src io.Reader, flows []*file.Flow, task *file.Tunnel, limiter *rate.Rate, remote string) (written int64, err error) {
-	buf := common.BufPoolCopy.Get()
-	defer common.BufPoolCopy.Put(buf)
+	return copyBufferWithRate(dst, src, flows, task, limiter, remote, false)
+}
+
+func copyBufferWithRate(dst io.Writer, src io.Reader, flows []*file.Flow, task *file.Tunnel, limiter *rate.Rate, remote string, datagrams bool) (written int64, err error) {
+	var buf []byte
+	if datagrams {
+		buf = common.BufPool.Get()
+		defer common.BufPool.Put(buf)
+	} else {
+		buf = common.BufPoolCopy.Get()
+		defer common.BufPoolCopy.Put(buf)
+	}
 
 	checkedHTTP := false
 
 	for {
 		nr, er := src.Read(buf)
 
-		if nr > 0 && task != nil && !checkedHTTP {
+		if !datagrams && nr > 0 && task != nil && !checkedHTTP {
 			checkedHTTP = true
 			sample := buf[:nr]
 			if len(sample) > 4096 {
@@ -104,6 +116,9 @@ func CopyBufferWithRate(dst io.Writer, src io.Reader, flows []*file.Flow, task *
 				}
 			}
 			if ew != nil {
+				if datagrams && common.IsMessageTooLong(ew) {
+					continue
+				}
 				err = ew
 				break
 			}
@@ -134,15 +149,16 @@ func copyConnGroup(group interface{}) {
 		_ = cg.dst.Close()
 	}()
 
-	*cg.n, _ = CopyBufferWithRate(cg.dst, cg.src, cg.flows, cg.task, cg.limiter, cg.remote)
+	*cg.n, _ = copyBufferWithRate(cg.dst, cg.src, cg.flows, cg.task, cg.limiter, cg.remote, cg.datagrams)
 }
 
 type Conns struct {
-	conn1 io.ReadWriteCloser // mux connection
-	conn2 net.Conn           // outside connection
-	flows []*file.Flow       // support multiple flows
-	wg    *sync.WaitGroup
-	task  *file.Tunnel
+	Datagrams bool
+	conn1     io.ReadWriteCloser // mux connection
+	conn2     net.Conn           // outside connection
+	flows     []*file.Flow       // support multiple flows
+	wg        *sync.WaitGroup
+	task      *file.Tunnel
 }
 
 func NewConns(c1 io.ReadWriteCloser, c2 net.Conn, flows []*file.Flow, wg *sync.WaitGroup, task *file.Tunnel) Conns {
@@ -171,8 +187,8 @@ func copyConns(group interface{}) {
 		inRate = conns.task.RateIn
 		outRate = conns.task.RateOut
 	}
-	_ = connCopyPool.Invoke(newConnGroup(conns.conn1, conns.conn2, wg, &in, conns.flows, conns.task, inRate, remoteAddr))
-	_ = connCopyPool.Invoke(newConnGroup(conns.conn2, conns.conn1, wg, &out, conns.flows, conns.task, outRate, remoteAddr))
+	_ = connCopyPool.Invoke(newConnGroup(conns.conn1, conns.conn2, wg, &in, conns.flows, conns.task, inRate, remoteAddr, conns.Datagrams))
+	_ = connCopyPool.Invoke(newConnGroup(conns.conn2, conns.conn1, wg, &out, conns.flows, conns.task, outRate, remoteAddr, conns.Datagrams))
 
 	wg.Wait()
 	if conns.task != nil && conns.task.Flow != nil {

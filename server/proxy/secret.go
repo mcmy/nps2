@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"github.com/mcmy/nps2/lib/rate"
 	"net"
 
 	"github.com/mcmy/nps2/lib/common"
@@ -74,6 +75,7 @@ func (s *SecretServer) HandleSecret(src net.Conn) error {
 	}
 	localProxy = s.AllowLocalProxy && localProxy || s.Task.Client.Id < 0
 	link := conn.NewLink(connType, host, s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, c.Conn.RemoteAddr().String(), localProxy)
+	link.Ingress = s.Task.IngressPolicy("download")
 	target, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, s.Task)
 	if err != nil {
 		_ = c.Close()
@@ -82,7 +84,13 @@ func (s *SecretServer) HandleSecret(src net.Conn) error {
 	}
 
 	if needAck {
-		if err := conn.WriteACK(c.Conn, link.Option.Timeout); err != nil {
+		var ackErr error
+		if lk.Option.IngressAck && connType == common.CONN_TCP {
+			ackErr = conn.WriteIngressACK(c.Conn, link.Option.Timeout, s.Task.IngressPolicy("upload"))
+		} else {
+			ackErr = conn.WriteACK(c.Conn, link.Option.Timeout)
+		}
+		if err := ackErr; err != nil {
 			logs.Warn("write ACK failed: %v", err)
 			_ = c.Close()
 			_ = target.Close()
@@ -91,6 +99,9 @@ func (s *SecretServer) HandleSecret(src net.Conn) error {
 		logs.Trace("sent ACK before proceeding")
 	}
 
+	if connType == common.CONN_TCP {
+		c.Conn = rate.ServerIngress.Wrap(c.Conn, s.Task.IngressPolicy("upload"), false, false)
+	}
 	if localProxy {
 		isFramed := connType == common.CONN_UDP
 		conn.CopyWaitGroup(c.Conn, target, false, false, s.Task.Client.Rate, []*file.Flow{s.Task.Flow, s.Task.Client.Flow}, false, s.Task.Target.ProxyProtocol, rb, s.Task, localProxy, isFramed)
