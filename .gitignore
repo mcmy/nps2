@@ -6,6 +6,7 @@
 .vscode/
 *.tar.gz
 *.json
+!.github/release-targets.json
 *.tmp
 /build
 

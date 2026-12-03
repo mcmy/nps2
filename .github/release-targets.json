@@ -1,0 +1,23 @@
+{
+  "images": [
+    {"group": "image-amd64", "targets": "linux/amd64"},
+    {"group": "image-arm", "targets": "linux/arm"},
+    {"group": "image-arm64", "targets": "linux/arm64"},
+    {"group": "image-386", "targets": "linux/386"},
+    {"group": "image-ppc64le", "targets": "linux/ppc64le"},
+    {"group": "image-s390x", "targets": "linux/s390x"}
+  ],
+  "archives": [
+    {"group": "sdk", "targets": "sdk"},
+    {"group": "darwin", "targets": "darwin/amd64 darwin/arm64"},
+    {"group": "windows", "targets": "windows/386 windows/amd64 windows/arm64"},
+    {"group": "freebsd-x86", "targets": "freebsd/386 freebsd/amd64"},
+    {"group": "freebsd-arm", "targets": "freebsd/arm freebsd/arm64"},
+    {"group": "arm", "targets": "linux/arm/5 linux/arm/6 linux/arm/7"},
+    {"group": "mips", "targets": "linux/mips linux/mips/softfloat"},
+    {"group": "mipsle", "targets": "linux/mipsle linux/mipsle/softfloat"},
+    {"group": "mips64", "targets": "linux/mips64 linux/mips64le"},
+    {"group": "riscv-loong", "targets": "linux/riscv64 linux/loong64"},
+    {"group": "android", "targets": "android/arm64"}
+  ]
+}

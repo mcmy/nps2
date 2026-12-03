@@ -1,151 +1,68 @@
 #!/bin/bash
-set -e
-
-export GOPROXY=direct
-
-CURRENT_GO_VERSION=$(go version | awk '{print $3}' | sed 's/go//')
-go mod edit -go=$CURRENT_GO_VERSION
-go mod tidy
-echo "Updated go.mod to Go version: $CURRENT_GO_VERSION"
-
-sudo apt-get update
-sudo apt-get install -y gcc-mingw-w64-i686 gcc-multilib
+set -euo pipefail
 
 COMMON_LDFLAGS="-s -w"
-
-TARGETS=(
-  "android arm64"
-  "darwin amd64"
-  "darwin arm64"
-  "freebsd 386"
-  "freebsd amd64"
-  "freebsd arm64"
-  "freebsd arm"
-  "linux arm 5"
-  "linux arm 6"
-  "linux arm 7"
-  "linux loong64"
-  "linux mips64le"
-  "linux mips64"
-  "linux mipsle"
-  "linux mipsle softfloat"
-  "linux mips"
-  "linux mips softfloat"
-  "linux riscv64"
-  "windows 386"
-  "windows amd64"
-  "windows arm64"
-)
-
-NPC_TAR_FILES="conf/npc.conf conf/multi_account.conf"
-NPS_TAR_FILES="conf/nps.conf web/static"
 
 SDK_TARGETS=(
   "windows 386 i686-w64-mingw32-gcc"
   "linux 386 gcc"
 )
 
-build_binary() {
-  local name="$1"
-  local os="$2"
-  local arch="$3"
-  local extra="$4"
-  local ext=""
-  [ "$os" = "windows" ] && ext=".exe"
-
-  local envstr=""
-  case "$arch" in
-    "arm")
-      [[ -n "$extra" ]] && envstr="GOARM=$extra"
+build_target() {
+  local target="$1" os arch variant arch_tag ext="" ldflags="$COMMON_LDFLAGS"
+  IFS=/ read -r os arch variant <<< "$target"
+  local -a go_env=(CGO_ENABLED=0 "GOOS=$os" "GOARCH=$arch")
+  arch_tag="$arch"
+  case "$variant" in
+    5|6|7)
+      go_env+=("GOARM=$variant")
+      arch_tag="arm_v$variant"
+      ldflags+=" -X github.com/mcmy/nps2/lib/install.BuildTarget=v$variant"
       ;;
-    "386")
-      [[ -n "$extra" ]] && envstr="GO386=$extra"
+    softfloat)
+      go_env+=(GOMIPS=softfloat)
+      arch_tag="${arch}_softfloat"
+      ldflags+=" -X github.com/mcmy/nps2/lib/install.BuildTarget=softfloat"
       ;;
-    "amd64")
-      [[ -n "$extra" ]] && envstr="GOAMD64=$extra"
-      ;;
-    "mips"|"mipsle")
-      [[ -n "$extra" ]] && envstr="GOMIPS=$extra"
-      ;;
-    *)
-      ;;
+    '') ;;
+    *) echo "Unknown target variant: $target" >&2; return 1 ;;
   esac
-
-  local arch_tag=""
-  if [[ -n "$extra" ]]; then
-    if [[ "$arch" == "arm" ]]; then
-      arch_tag="v${extra}"
-    else
-      arch_tag="${extra}"
-    fi
-  fi
-
-  local build_ldflags="$COMMON_LDFLAGS"
-  if [[ -n "$arch_tag" ]]; then
-    build_ldflags+=" -X 'github.com/mcmy/nps2/lib/install.BuildTarget=${arch_tag}'"
-  fi
-
-  if [[ -n "$envstr" ]]; then
-    eval "CGO_ENABLED=0 GOOS=\"$os\" GOARCH=\"$arch\" $envstr go build -trimpath -ldflags \"$build_ldflags\" -o \"$name$ext\" \"./cmd/$name/$name.go\""
-  else
-    eval "CGO_ENABLED=0 GOOS=\"$os\" GOARCH=\"$arch\" go build -trimpath -ldflags \"$build_ldflags\" -o \"$name$ext\" \"./cmd/$name/$name.go\""
-  fi
-}
-
-package_binary() {
-  local name="$1"
-  local os="$2"
-  local arch="$3"
-  local extra="$4"
-  local tar_files="$5"
-  local suffix="$6"
-  local ext=""
-  [ "$os" = "windows" ] && ext=".exe"
-  local bin="$name$ext"
-
-  local arch_tag="$arch"
-  if [[ -n "$extra" ]]; then
-    if [[ "$arch" == "arm" ]]; then
-      arch_tag="${arch}_v${extra}"
-    else
-      arch_tag="${arch}_${extra}"
-    fi
-  fi
-
-  local tarname="${os}_${arch_tag}_${suffix}.tar.gz"
-  tar -czvf "$tarname" $bin $tar_files
-  rm -f "$bin"
-}
-
-build_all_targets() {
-  local name="$1"
-  local suffix="$2"
-  local targets=("${!3}")
-  local tar_files="$4"
-
-  for entry in "${targets[@]}"; do
-    IFS=' ' read -r os arch extra <<< "$entry"
-    build_binary "$name" "$os" "$arch" "$extra"
-    package_binary "$name" "$os" "$arch" "$extra" "$tar_files" "$suffix"
-  done
+  if [[ "$os" == windows ]]; then ext=.exe; fi
+  local prefix="${os}_${arch_tag}"
+  echo "Building $target"
+  env "${go_env[@]}" go build -trimpath -ldflags "$ldflags" -o "npc$ext" ./cmd/npc/npc.go
+  tar -czf "${prefix}_client.tar.gz" "npc$ext" conf/npc.conf conf/multi_account.conf
+  rm -f "npc$ext"
+  env "${go_env[@]}" go build -trimpath -ldflags "$ldflags" -o "nps$ext" ./cmd/nps/nps.go
+  tar -czf "${prefix}_server.tar.gz" "nps$ext" conf/nps.conf web/static
+  rm -f "nps$ext"
 }
 
 build_sdk() {
-  rm -rf sdk_*
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686 gcc-multilib
+  local target os arch cc folder ext
+  local -a folders=()
   for target in "${SDK_TARGETS[@]}"; do
-    IFS=' ' read -r os arch cc <<< "$target"
-    local folder="sdk_${os}_${arch}"
+    read -r os arch cc <<< "$target"
+    folder="sdk_${os}_${arch}"
+    folders+=("$folder")
     mkdir -p "$folder"
-    local ext=""
-    [ "$os" = "windows" ] && ext=".dll" || ext=".so"
-    CGO_ENABLED=1 GOOS=$os GOARCH=$arch CC=$cc \
-      go build -tags sdk -trimpath -buildmode=c-shared -ldflags "$COMMON_LDFLAGS" -o "$folder/npc_sdk$ext" cmd/npc/sdk.go
-    cp npc_sdk.h "$folder"/ 2>/dev/null || true
+    if [[ "$os" == windows ]]; then ext=dll; else ext=so; fi
+    CGO_ENABLED=1 GOOS="$os" GOARCH="$arch" CC="$cc" \
+      go build -tags sdk -trimpath -buildmode=c-shared -ldflags "$COMMON_LDFLAGS" \
+      -o "$folder/npc_sdk.$ext" cmd/npc/sdk.go
   done
-  tar -czvf npc_sdk.tar.gz sdk_*
-  rm -rf sdk_*
+  tar -czf npc_sdk.tar.gz "${folders[@]}"
+  rm -rf -- "${folders[@]}"
 }
 
-build_sdk
-build_all_targets npc "client" TARGETS[@] "$NPC_TAR_FILES"
-build_all_targets nps "server" TARGETS[@] "$NPS_TAR_FILES"
+if [[ $# == 0 ]]; then
+  targets=$(jq -r '.archives[].targets | split(" ")[] | select(. != "sdk")' .github/release-targets.json)
+  build_sdk
+  while read -r target; do build_target "$target"; done <<< "$targets"
+elif [[ "$1" == sdk && $# == 1 ]]; then
+  build_sdk
+else
+  for target in "$@"; do build_target "$target"; done
+fi

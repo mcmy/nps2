@@ -17,17 +17,19 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     if [ -n "$TARGETVARIANT" ]; then target_goarm="${TARGETVARIANT#v}"; fi; \
     export CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH"; \
     if [ -n "$target_goarm" ]; then export GOARM="$target_goarm"; fi; \
-    go build -trimpath -buildvcs=false -ldflags="-s -w" ./cmd/nps/nps.go
-RUN mkdir -p /app && \
-    mkdir -p /app/web && \
-    cp ./nps /app/ && \
-    cp -r ./web/static /app/web/ && \
-    cp ./conf/nps.conf /app/nps.conf.sample && \
-    cp ./entrypoint.nps.sh /app/entrypoint.sh && \
-    chmod +x /app/entrypoint.sh
+    mkdir -p "/out/$TARGETARCH" && \
+    go build -o "/out/$TARGETARCH/nps" -trimpath -buildvcs=false -ldflags="-s -w" ./cmd/nps/nps.go
+
+# Release builds supply this stage as a named Buildx context.
+FROM scratch AS compiled
+COPY --from=builder /out/ /
 
 FROM alpine
+ARG TARGETARCH
 RUN apk add --no-cache tzdata nano ca-certificates && update-ca-certificates
-COPY --from=builder /app/ /
+COPY --from=compiled /${TARGETARCH}/nps /nps
+COPY web/static /web/static
+COPY conf/nps.conf /nps.conf.sample
+COPY --chmod=755 entrypoint.nps.sh /entrypoint.sh
 VOLUME /conf
 CMD ["/entrypoint.sh"]

@@ -8,51 +8,35 @@ on:
       - 'v*'
 
 permissions:
-  actions: write
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
+  prepare:
+    uses: ./.github/workflows/warm-release-cache.yml
+
+  ui:
+    uses: ./.github/workflows/prepare-release.yml
+
+  build-linux:
+    needs: [prepare, ui]
+    uses: ./.github/workflows/release-archives.yml
+    with:
+      download-ui: ${{ needs.ui.outputs.download-ui == 'true' }}
+      groups: ${{ needs.prepare.outputs.images }}
+
   build-release:
-    name: Build release archives
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/ui/package-lock.json
-
-      - name: Build management UI
-        run: |
-          cd web/ui
-          npm ci
-          npm run build
-
-      - name: Build release archives
-        run: |
-          chmod +x build.assets.sh
-          ./build.assets.sh
-
-      - name: Upload release archives
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-archives-native
-          path: '*.tar.gz'
-          if-no-files-found: error
+    needs: [prepare, ui]
+    uses: ./.github/workflows/release-archives.yml
+    with:
+      download-ui: ${{ needs.ui.outputs.download-ui == 'true' }}
+      groups: ${{ needs.prepare.outputs.archives }}
 
   build-docker:
     name: Build and push ${{ matrix.image }} image
+    needs: build-linux
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     strategy:
       fail-fast: true
@@ -68,11 +52,9 @@ jobs:
         run: |
           ref="$GITHUB_REF_NAME"
           if [[ "$GITHUB_REF_TYPE" == "tag" && "$ref" == v* ]]; then
-            version="$ref"
             image_tag="${ref//\//-}"
             channel="stable"
           elif [[ "$GITHUB_REF_TYPE" == "branch" && "$ref" == dev/v* ]]; then
-            version="${ref#dev/}"
             image_tag="dev"
             channel="dev"
           else
@@ -80,22 +62,37 @@ jobs:
             exit 1
           fi
 
-          go_version="$(awk '$1 == "go" { print $2; exit }' go.mod)"
-          if [[ -z "$go_version" ]]; then
-            echo "Unable to resolve Go version from go.mod" >&2
-            exit 1
-          fi
-
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
           echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
-          echo "go_version=$go_version" >> "$GITHUB_OUTPUT"
           echo "image_tags<<EOF" >> "$GITHUB_OUTPUT"
           echo "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}:${image_tag}" >> "$GITHUB_OUTPUT"
           if [[ "$channel" == "stable" ]]; then
             echo "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}:latest" >> "$GITHUB_OUTPUT"
           fi
           echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Download Linux archives for images
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-archives-image-*-${{ matrix.image }}
+          path: dist/release
+          merge-multiple: true
+
+      - name: Extract image binaries and web assets
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          suffix=client
+          if [[ "$IMAGE" == nps ]]; then suffix=server; fi
+          for arch in amd64 arm arm64 386 ppc64le s390x; do
+            mkdir -p "$RUNNER_TEMP/compiled/$arch"
+            tar -xzf "dist/release/linux_${arch}_${suffix}.tar.gz" \
+              -C "$RUNNER_TEMP/compiled/$arch" "$IMAGE"
+          done
+          if [[ "$IMAGE" == nps ]]; then
+            rm -rf web/static
+            tar -xzf dist/release/linux_amd64_server.tar.gz web/static
+          fi
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -118,68 +115,11 @@ jobs:
           platforms: linux/amd64,linux/arm,linux/arm64,linux/386,linux/ppc64le,linux/s390x
           push: true
           tags: ${{ steps.image-tag.outputs.image_tags }}
-          cache-from: type=gha,scope=docker-${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.image }}
-          build-args: |
-            GO_VERSION=${{ steps.image-tag.outputs.go_version }}
-
-      - name: Package Linux release archives
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          tag="${{ steps.image-tag.outputs.image_tag }}"
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}:${tag}"
-          platforms=(linux/386 linux/amd64 linux/arm linux/arm64 linux/ppc64le linux/s390x)
-
-          case "${{ matrix.image }}" in
-            nps) suffix="server" ;;
-            npc) suffix="client" ;;
-          esac
-
-          mkdir -p dist/release
-          for platform in "${platforms[@]}"; do
-            platform_name="${platform//\//_}"
-            stage_dir="$(mktemp -d)"
-            container_id=""
-
-            cleanup() {
-              if [[ -n "$container_id" ]]; then
-                docker rm "$container_id" >/dev/null 2>&1 || true
-              fi
-              rm -rf -- "$stage_dir"
-            }
-            trap cleanup EXIT
-
-            echo "Packaging $image for $platform"
-            docker pull --platform "$platform" "$image"
-            container_id="$(docker create --platform "$platform" "$image")"
-            mkdir -p "$stage_dir/conf"
-
-            if [[ "${{ matrix.image }}" == "nps" ]]; then
-              docker cp "$container_id:/nps" "$stage_dir/nps"
-              docker cp "$container_id:/nps.conf.sample" "$stage_dir/conf/nps.conf"
-              docker cp "$container_id:/web" "$stage_dir/web"
-              archive_entries=(nps conf web)
-            else
-              docker cp "$container_id:/npc" "$stage_dir/npc"
-              cp conf/npc.conf conf/multi_account.conf "$stage_dir/conf/"
-              archive_entries=(npc conf)
-            fi
-
-            tar -czf "dist/release/${platform_name}_${suffix}.tar.gz" \
-              -C "$stage_dir" "${archive_entries[@]}"
-
-            trap - EXIT
-            cleanup
-          done
-
-      - name: Upload image release archives
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-archives-${{ matrix.image }}
-          path: dist/release/*.tar.gz
-          if-no-files-found: error
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ steps.image-tag.outputs.owner }}/${{ matrix.image }}:latest
+            type=registry,ref=ghcr.io/${{ steps.image-tag.outputs.owner }}/${{ matrix.image }}:dev
+          cache-to: type=inline
+          build-contexts: compiled=${{ runner.temp }}/compiled
 
   push-dockerhub:
     name: Push ${{ matrix.image }} to Docker Hub
@@ -243,18 +183,16 @@ jobs:
           source_image="ghcr.io/${GHCR_OWNER,,}/${IMAGE_NAME}:${IMAGE_TAG}"
           target_image="docker.io/${DOCKERHUB_NAMESPACE,,}/${IMAGE_NAME}:${IMAGE_TAG}"
 
-          docker buildx imagetools create \
-            --tag "$target_image" \
-            "$source_image"
-
+          tags=(--tag "$target_image")
           if [[ "$CHANNEL" == "stable" ]]; then
-            docker buildx imagetools create \
-              --tag "docker.io/${DOCKERHUB_NAMESPACE,,}/${IMAGE_NAME}:latest" \
-              "ghcr.io/${GHCR_OWNER,,}/${IMAGE_NAME}:latest"
+            tags+=(--tag "docker.io/${DOCKERHUB_NAMESPACE,,}/${IMAGE_NAME}:latest")
           fi
+          docker buildx imagetools create "${tags[@]}" "$source_image"
 
   publish-release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [build-release, build-docker, push-dockerhub]
     runs-on: ubuntu-latest
     steps:

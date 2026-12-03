@@ -1,0 +1,86 @@
+name: Compile archive groups
+
+on:
+  workflow_call:
+    inputs:
+      download-ui:
+        type: boolean
+        default: false
+      groups:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  archives:
+    runs-on: ubuntu-latest
+    name: Build ${{ matrix.group }}
+    strategy:
+      matrix:
+        include: ${{ fromJSON(inputs.groups) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        id: go
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Restore compiled Go packages for this group
+        uses: actions/cache/restore@v5
+        id: compiled
+        with:
+          lookup-only: ${{ github.ref == 'refs/heads/main' }}
+          path: ${{ steps.go.outputs.GOCACHE }}
+          key: release-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.group }}-${{ hashFiles('go.mod', 'go.sum', 'build.assets.sh', '.github/workflows/release-archives.yml', '.github/release-targets.json') }}
+      - name: Restore shared Go modules
+        if: github.ref != 'refs/heads/main' || steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.go.outputs.GOMODCACHE }}
+          key: release-modules-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - name: Clear checked-in UI before unpacking the current build
+        if: inputs.download-ui && matrix.group != 'sdk'
+        run: rm -rf web/static/app
+      - uses: actions/download-artifact@v8
+        if: inputs.download-ui && matrix.group != 'sdk'
+        with:
+          name: management-ui
+          path: web/static/app
+      - name: Build archives
+        if: github.ref != 'refs/heads/main' || steps.compiled.outputs.cache-hit != 'true'
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          read -ra targets <<< "$TARGETS"
+          ./build.assets.sh "${targets[@]}"
+      - name: Save compiled Go packages
+        if: github.ref_type == 'branch' && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.go.outputs.GOCACHE }}
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v7
+        if: github.ref != 'refs/heads/main' && !startsWith(matrix.group, 'image-')
+        with:
+          name: release-archives-${{ matrix.group }}
+          path: '*.tar.gz'
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload npc archive for the image and release
+        uses: actions/upload-artifact@v7
+        if: github.ref != 'refs/heads/main' && startsWith(matrix.group, 'image-')
+        with:
+          name: release-archives-${{ matrix.group }}-npc
+          path: '*_client.tar.gz'
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload nps archive for the image and release
+        uses: actions/upload-artifact@v7
+        if: github.ref != 'refs/heads/main' && startsWith(matrix.group, 'image-')
+        with:
+          name: release-archives-${{ matrix.group }}-nps
+          path: '*_server.tar.gz'
+          if-no-files-found: error
+          compression-level: 0

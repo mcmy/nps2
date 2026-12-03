@@ -1,0 +1,70 @@
+name: Prepare Go release caches
+
+on:
+  workflow_call:
+    outputs:
+      images:
+        value: ${{ jobs.prepare.outputs.images }}
+      archives:
+        value: ${{ jobs.prepare.outputs.archives }}
+  push:
+    branches: [main]
+    paths:
+      - go.mod
+      - go.sum
+      - build.assets.sh
+      - .github/workflows/release-archives.yml
+      - .github/release-targets.json
+      - .github/workflows/warm-release-cache.yml
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Go modules and target matrix
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.matrix.outputs.images }}
+      archives: ${{ steps.matrix.outputs.archives }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: matrix
+        run: |
+          echo "images=$(jq -c .images .github/release-targets.json)" >> "$GITHUB_OUTPUT"
+          echo "archives=$(jq -c .archives .github/release-targets.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        id: go
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check shared Go module cache
+        uses: actions/cache/restore@v5
+        id: modules
+        with:
+          path: ${{ steps.go.outputs.GOMODCACHE }}
+          key: release-modules-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+          lookup-only: true
+      - name: Download Go modules
+        if: steps.modules.outputs.cache-hit != 'true'
+        run: go mod download
+      - name: Save shared Go modules
+        if: steps.modules.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.go.outputs.GOMODCACHE }}
+          key: ${{ steps.modules.outputs.cache-primary-key }}
+
+  build-linux:
+    if: github.ref == 'refs/heads/main'
+    needs: prepare
+    uses: ./.github/workflows/release-archives.yml
+    with:
+      groups: ${{ needs.prepare.outputs.images }}
+
+  build-release:
+    if: github.ref == 'refs/heads/main'
+    needs: prepare
+    uses: ./.github/workflows/release-archives.yml
+    with:
+      groups: ${{ needs.prepare.outputs.archives }}
