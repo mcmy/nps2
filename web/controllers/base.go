@@ -5,6 +5,7 @@ import (
 	"html"
 	"html/template"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,7 @@ type BaseController struct {
 	beego.Controller
 	controllerName string
 	actionName     string
+	isAdmin        bool
 }
 
 func (s *BaseController) Prepare() {
@@ -37,25 +39,28 @@ func (s *BaseController) Prepare() {
 	timestamp := s.GetIntNoErr("timestamp")
 	configKey := beego.AppConfig.DefaultString("auth_key", "")
 	timeNowUnix := common.TimeNow().Unix()
-	if !isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
+	if isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
+		s.isAdmin = true
+	} else {
 		if s.GetSession("auth") != true {
-			s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
+			s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", http.StatusFound)
 			s.StopRun()
 			return
 		}
-	} else {
-		s.SetSession("isAdmin", true)
-		s.Data["isAdmin"] = true
+		s.isAdmin = s.GetSession("isAdmin") == true
+		if !s.isAdmin {
+			clientID, ok := s.GetSession("clientId").(int)
+			if !ok || clientID <= 0 {
+				s.CustomAbort(http.StatusForbidden, "client access required")
+				return
+			}
+			s.Ctx.Input.SetData("client_id", clientID)
+			s.Ctx.Input.SetParam("client_id", strconv.Itoa(clientID))
+			s.Data["username"] = s.GetSession("username")
+			s.CheckUserAuth()
+		}
 	}
-	if s.GetSession("isAdmin") != nil && !s.GetSession("isAdmin").(bool) {
-		s.Ctx.Input.SetData("client_id", s.GetSession("clientId").(int))
-		s.Ctx.Input.SetParam("client_id", strconv.Itoa(s.GetSession("clientId").(int)))
-		s.Data["isAdmin"] = false
-		s.Data["username"] = s.GetSession("username")
-		s.CheckUserAuth()
-	} else {
-		s.Data["isAdmin"] = true
-	}
+	s.Data["isAdmin"] = s.isAdmin
 
 	if s.controllerName == "index" {
 		s.checkClientLinkMutation()

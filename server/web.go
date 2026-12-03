@@ -17,21 +17,34 @@ import (
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server/connection"
 	"github.com/mcmy/nps2/server/proxy"
 	"github.com/mcmy/nps2/server/tool"
 )
 
 // NPS owns the listeners, so initialize the Beego handler before serving them.
-var initWebHandler = sync.OnceValue(func() error {
+var initWebHandler = sync.OnceValues(func() (http.Handler, error) {
 	config := beego.BConfig
 	if err := beego.AddViewPath(config.WebConfig.ViewsPath); err != nil {
-		return fmt.Errorf("initialize web templates: %w", err)
+		return nil, fmt.Errorf("initialize web templates: %w", err)
 	}
 
-	manager, err := newWebSessionManager(config)
+	sessionConfig, err := webSessionConfig(config)
 	if err != nil {
-		return fmt.Errorf("initialize web sessions: %w", err)
+		return nil, fmt.Errorf("initialize web sessions: %w", err)
+	}
+	provider := config.WebConfig.Session.SessionProvider
+	managerProvider := provider
+	if provider == "file" {
+		managerProvider, err = websession.FileProviderName()
+		if err != nil {
+			return nil, fmt.Errorf("initialize web file sessions: %w", err)
+		}
+	}
+	manager, err := session.NewManager(managerProvider, sessionConfig)
+	if err != nil {
+		return nil, fmt.Errorf("initialize web sessions: %w", err)
 	}
 	config.WebConfig.Session.SessionOn = true
 	beego.GlobalSessions = manager
@@ -47,11 +60,15 @@ var initWebHandler = sync.OnceValue(func() error {
 			beego.AppConfig.DefaultStrings("includedMethods", []string{http.MethodGet}),
 		)
 	}
-	beego.BeeApp.Handlers.Init()
-	return nil
+	handlers := beego.BeeApp.Handlers
+	handlers.Init()
+	if provider == "file" {
+		return websession.ProtectFileRequests(handlers, sessionConfig), nil
+	}
+	return handlers, nil
 })
 
-func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
+func webSessionConfig(config *beego.Config) (*session.ManagerConfig, error) {
 	s := config.WebConfig.Session
 	body := beego.AppConfig.DefaultString("sessionConfig", "")
 	if body != "" {
@@ -59,9 +76,9 @@ func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
 		if err := json.Unmarshal([]byte(body), &conf); err != nil {
 			return nil, err
 		}
-		return session.NewManager(s.SessionProvider, &conf)
+		return &conf, nil
 	}
-	return session.NewManager(s.SessionProvider, &session.ManagerConfig{
+	return &session.ManagerConfig{
 		CookieName:              s.SessionName,
 		EnableSetCookie:         s.SessionAutoSetCookie,
 		Gclifetime:              s.SessionGCMaxLifetime,
@@ -75,7 +92,7 @@ func newWebSessionManager(config *beego.Config) (*session.Manager, error) {
 		EnableSidInURLQuery:     s.SessionEnableSidInURLQuery,
 		CookieSameSite:          s.SessionCookieSameSite,
 		SessionIDPrefix:         s.SessionIDPrefix,
-	})
+	}, nil
 }
 
 func registerWebErrors() {
@@ -100,10 +117,10 @@ type WebServer struct {
 }
 
 func (s *WebServer) Start() error {
-	if err := initWebHandler(); err != nil {
+	handler, err := initWebHandler()
+	if err != nil {
 		return err
 	}
-	handler := beego.BeeApp.Handlers
 	ip := connection.WebIp
 	p := connection.WebPort
 

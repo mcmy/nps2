@@ -4,6 +4,7 @@ import (
 	"html/template"
 	"math/rand"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -422,8 +424,12 @@ func (s *LoginController) Register() {
 }
 
 func (s *LoginController) Out() {
-	s.SetSession("auth", false)
-	s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/login/index", 302)
+	if err := websession.Destroy(&s.Controller); err != nil {
+		logs.Warn("Unable to end web session: %v", err)
+		s.CustomAbort(http.StatusInternalServerError, "unable to end session")
+		return
+	}
+	s.Redirect(beego.AppConfig.DefaultString("web_base_url", "")+"/", http.StatusFound)
 }
 
 // GetLoginBanList 获取当前所有封禁记录

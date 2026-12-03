@@ -7,8 +7,7 @@ type GlobalController struct {
 }
 
 func (s *GlobalController) Index() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 
@@ -24,8 +23,7 @@ func (s *GlobalController) Index() {
 }
 
 func (s *GlobalController) Save() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 
@@ -45,8 +43,7 @@ func (s *GlobalController) Save() {
 
 // BanList 封禁列表管理页面
 func (s *GlobalController) BanList() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 
@@ -67,8 +64,7 @@ func (s *GlobalController) BanList() {
 
 // Unban 解除指定key的封禁
 func (s *GlobalController) Unban() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 	key := s.GetString("key")
@@ -85,8 +81,7 @@ func (s *GlobalController) Unban() {
 
 // UnbanAll 清除所有封禁记录
 func (s *GlobalController) UnbanAll() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 
@@ -96,8 +91,7 @@ func (s *GlobalController) UnbanAll() {
 
 // BanClean 强制清理失效条目
 func (s *GlobalController) BanClean() {
-	isAdmin, ok := s.GetSession("isAdmin").(bool)
-	if !ok || !isAdmin {
+	if !s.isAdmin {
 		return
 	}
 

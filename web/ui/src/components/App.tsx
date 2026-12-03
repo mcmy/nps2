@@ -52,7 +52,19 @@ function AppContent() {
   if (error || !discovery) return <div className="boot-screen"><div className="error-panel"><ServerCog /><h2>{t('无法连接管理服务')}</h2><p>{error || t('服务返回了无效配置')}</p><button className="btn primary" onClick={() => void load()}><RefreshCw />{t('重试')}</button></div></div>;
   if (!discovery.session.authenticated) return <><AuthScreen discovery={discovery} theme={theme} onThemeChange={() => setTheme(theme === 'light' ? 'dark' : 'light')} notify={notify} onAuthenticated={() => void load()} /><Toasts items={toasts} dismiss={id => setToasts(items => items.filter(item => item.id !== id))} /></>;
 
-  async function logout() { try { if (discovery!.routes.logout) await fetch(discovery!.routes.logout, { credentials: 'same-origin', redirect: 'manual' }); clearAccessToken(); await load(); } catch (cause) { notify((cause as Error).message, 'error'); } }
+  async function logout() {
+    try {
+      const route = discovery?.routes.logout;
+      if (route) {
+        const response = await fetch(route, { credentials: 'same-origin', redirect: 'manual' });
+        if (!response.ok && response.type !== 'opaqueredirect') throw new Error(response.statusText);
+      }
+      clearAccessToken();
+      await load();
+    } catch (cause) {
+      notify((cause as Error).message, 'error');
+    }
+  }
   const currentInfo = pageInfo[page];
   return <div className="app-shell">{mobileOpen && <div className="sidebar-scrim" onClick={() => setMobileOpen(false)} />}
     <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}><div className="sidebar-brand"><div className="brand-mark">N</div><div><div className="brand-name">{discovery.app.name}</div><small>{discovery.app.version || 'Management'}</small></div></div>

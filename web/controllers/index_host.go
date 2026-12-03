@@ -111,7 +111,7 @@ func (s *IndexController) AddHost() {
 		s.display("index/hadd")
 	} else {
 		id := int(file.GetDb().JsonDb.GetHostId())
-		isAdmin := s.GetSession("isAdmin").(bool)
+		isAdmin := s.isAdmin
 		allowLocal := beego.AppConfig.DefaultBool("allow_user_local", beego.AppConfig.DefaultBool("allow_local_proxy", false)) || isAdmin
 		clientId := s.GetIntNoErr("client_id")
 		targetStr := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("target"), "\r\n", "\n")))
@@ -211,7 +211,7 @@ func (s *IndexController) EditHost() {
 			} else {
 				h.Client = client
 			}
-			isAdmin := s.GetSession("isAdmin").(bool)
+			isAdmin := s.isAdmin
 			allowLocal := beego.AppConfig.DefaultBool("allow_user_local", beego.AppConfig.DefaultBool("allow_local_proxy", false)) || isAdmin
 			targetStr := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("target"), "\r\n", "\n")))
 			if !isAdmin && strings.Contains(targetStr, "bridge://") {
