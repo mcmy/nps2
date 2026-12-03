@@ -43,6 +43,8 @@ type Rate struct {
 	bytesAcc     int64
 	lastSampleNs int64
 	nowBps       int64
+
+	waiters atomic.Int32 // outstanding paced reservations on this shared budget
 }
 
 type rateJSON struct {
@@ -244,6 +246,10 @@ func (r *Rate) GetContext(ctx context.Context, size int64) error {
 
 func (r *Rate) get(size int64, cancelCh <-chan struct{}) bool {
 	wait, stopCh := r.reserve(size)
+	if wait > 0 {
+		r.waiters.Add(1)
+		defer r.waiters.Add(-1)
+	}
 	return sleepNs(wait, stopCh, cancelCh)
 }
 

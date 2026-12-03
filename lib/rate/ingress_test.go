@@ -62,14 +62,14 @@ func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
 	var registry IngressRegistry
 	raw, peer := net.Pipe()
 	defer peer.Close()
-	const maxRead = 524
+	const maxRead = 2097
 	policy := []Budget{{Key: "task", BytesPerSecond: 256 << 10}}
 	c := registry.Wrap(raw, policy, false, false)
 	defer c.Close()
 	other, release := registry.Acquire(policy)
 	defer release()
 
-	if got := other.chunk(other.limit()); got != maxRead {
+	if got := other.chunk(); got != maxRead {
 		t.Fatalf("bulk-only read size = %d, want %d", got, maxRead)
 	}
 	if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
@@ -83,7 +83,7 @@ func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
 	if n, err := c.Read(buf); err != nil || n != 1 || buf[0] != 42 {
 		t.Fatalf("short read = %d, %v (first byte %d)", n, err, buf[0])
 	}
-	if got := other.chunk(other.limit()); got != maxRead {
+	if got := other.chunk(); got != maxRead {
 		t.Fatalf("shared read size after a small read = %d, want %d", got, maxRead)
 	}
 	for range 2 {

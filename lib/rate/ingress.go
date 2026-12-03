@@ -78,23 +78,33 @@ func (i *Ingress) limit() int64 {
 	return limit
 }
 
-// Bound the time that each busy stream can reserve ahead of a new arrival.
-// The bound also applies before the first short read on a quiet connection.
-func streamChunk(limit int64) int {
-	const maxChunk = 32 << 10
+const (
+	maxStreamChunk         = 32 << 10
+	streamWindowsPerSecond = 125 // 8 ms per window
+)
+
+// StreamChunk shares a scheduling window among this stream and reservations
+// already waiting on the bucket. Idle connections do not consume a share.
+func (r *Rate) StreamChunk() int {
+	limit := r.Limit()
 	if limit <= 0 {
-		return maxChunk
+		return maxStreamChunk
 	}
-	return int(max(int64(1), min(int64(maxChunk), limit/500))) // 2 ms of data
+	shares := 1 + int64(r.waiters.Load())
+	return streamChunk(limit, shares)
 }
 
-// StreamChunk returns the current maximum TCP reservation in bytes.
-func (r *Rate) StreamChunk() int { return streamChunk(r.Limit()) }
+func streamChunk(limit, shares int64) int {
+	return int(max(int64(1), min(int64(maxStreamChunk), limit/streamWindowsPerSecond/shares)))
+}
 
-func (i *Ingress) chunk(limit int64) int {
-	size := streamChunk(limit)
+func (i *Ingress) chunk() int {
+	size := maxStreamChunk
 	if i.readCap > 0 {
-		return min(size, i.readCap)
+		size = min(size, i.readCap)
+	}
+	for _, b := range i.buckets {
+		size = min(size, b.current().StreamChunk())
 	}
 	return size
 }
@@ -255,7 +265,7 @@ func (c *pacedConn) wait(n int, paid []*Rate) ([]*Rate, error) {
 		for {
 			b := slot.current()
 			delay, stop := b.reserve(int64(n))
-			err := c.waitReservation(time.Duration(delay), stop)
+			err := c.waitReservation(b, time.Duration(delay), stop)
 			if err != nil {
 				b.ReturnBucket(int64(n))
 				for _, r := range paid {
@@ -273,7 +283,11 @@ func (c *pacedConn) wait(n int, paid []*Rate) ([]*Rate, error) {
 	return paid, nil
 }
 
-func (c *pacedConn) waitReservation(delay time.Duration, stop <-chan struct{}) error {
+func (c *pacedConn) waitReservation(bucket *Rate, delay time.Duration, stop <-chan struct{}) error {
+	if delay > 0 {
+		bucket.waiters.Add(1)
+		defer bucket.waiters.Add(-1)
+	}
 	now := time.Now()
 	ready := now.Add(delay)
 	var timer *time.Timer
@@ -367,7 +381,7 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 	defer c.readMu.Unlock()
 	var charged [2]*Rate
 	if len(c.pending) > 0 {
-		n := min(len(p), len(c.pending), c.ingress.chunk(c.ingress.limit()))
+		n := min(len(p), len(c.pending), c.ingress.chunk())
 		if _, err := c.wait(n, charged[:0]); err != nil {
 			return 0, err
 		}
@@ -380,14 +394,16 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 		c.pending, c.pendingErr = nil, nil
 		return n, err
 	}
-	limit := c.ingress.limit()
 	if c.socket != nil {
-		c.socket.update(limit)
+		c.socket.update(c.ingress.limit())
 	}
-	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunk(limit))])
+	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunk())])
 	if n > 0 {
 		// A live limit can drop while the underlying Read is blocked.
-		if cap := c.ingress.chunk(c.ingress.limit()); n > cap {
+		// Only a lower configured limit requires buffering bytes already read.
+		// Changes in contention guide the next read without copying this one.
+		limit := c.ingress.limit()
+		if cap := streamChunk(limit, 1); limit > 0 && n > cap {
 			c.pending = append([]byte(nil), p[cap:n]...)
 			c.pendingErr, err = err, nil
 			n = cap
@@ -410,7 +426,7 @@ func (c *pacedConn) Write(p []byte) (int, error) {
 	}
 	total := 0
 	for len(p) > 0 {
-		chunk := p[:min(len(p), c.ingress.chunk(c.ingress.limit()))]
+		chunk := p[:min(len(p), c.ingress.chunk())]
 		var charged [2]*Rate
 		paid, err := c.wait(len(chunk), charged[:0])
 		if err != nil {

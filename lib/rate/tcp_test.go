@@ -35,18 +35,44 @@ func TestStreamChunksFollowSharedLiveLimit(t *testing.T) {
 	b, doneB := reg.Acquire(policy)
 	defer doneB()
 	live.SetLimit(256 << 10)
-	if size := a.chunk(a.limit()); size != 524 {
+	if size := a.chunk(); size != 2097 {
 		t.Fatalf("first bulk reservation = %d", size)
 	}
-	if size := b.chunk(b.limit()); size != 524 {
+	if size := b.chunk(); size != 2097 {
 		t.Fatalf("sibling bulk reservation = %d", size)
 	}
 	live.SetLimit(1126 << 10)
-	if size := b.chunk(b.limit()); size != 2306 {
+	if size := b.chunk(); size != 9224 {
 		t.Fatalf("new limit bulk reservation = %d", size)
 	}
 	live.SetLimit(0)
-	if size := b.chunk(b.limit()); size != 32<<10 {
+	if size := b.chunk(); size != 32<<10 {
 		t.Fatalf("unlimited reservation = %d", size)
+	}
+}
+
+func TestStreamChunkSharesActiveReservations(t *testing.T) {
+	var registry IngressRegistry
+	var live LiveBudget
+	live.SetLimit(256 << 10)
+	policy := []Budget{{Key: "task", BytesPerSecond: 1 << 20}, live.Budget()}
+	stream, release := registry.Acquire(policy)
+	defer release()
+	liveRate := live.current.Load()
+	liveRate.waiters.Add(3)
+	if got := stream.chunk(); got != 524 {
+		t.Fatalf("four active streams at 256 KiB/s: got %d bytes", got)
+	}
+	liveRate.waiters.Add(-3)
+	if got := stream.chunk(); got != 2097 {
+		t.Fatalf("single stream after contention: got %d bytes", got)
+	}
+	stream.buckets[0].waiters.Add(7)
+	if got := stream.chunk(); got != 1048 {
+		t.Fatalf("contended task budget: got %d bytes", got)
+	}
+	live.SetLimit(0)
+	if got := stream.chunk(); got != 1048 {
+		t.Fatalf("clearing client limit changed the shared task limit: %d bytes", got)
 	}
 }
