@@ -199,6 +199,67 @@ func TestManagementRoutes(t *testing.T) {
 	}
 }
 
+func TestManagementGlobalMethods(t *testing.T) {
+	for _, base := range []string{"", "/ops%20panel"} {
+		t.Run(base+"/", func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "conf"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			db := file.GetDb()
+			oldDB := db.JsonDb
+			db.JsonDb = file.NewJsonDb(root)
+			t.Cleanup(func() { db.JsonDb = oldDB })
+
+			handler, manager := managementRouter(t, base, "memory")
+			path := base + "/management/global"
+			sessionResponse := httptest.NewRecorder()
+			store, err := manager.SessionStart(sessionResponse, httptest.NewRequest(http.MethodGet, path, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"auth", "isAdmin"} {
+				if err := store.Set(t.Context(), key, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store.SessionRelease(t.Context(), sessionResponse)
+			cookie := getSessionCookie(t, sessionResponse)
+
+			checkRead := func(wantRules string) {
+				t.Helper()
+				rec := managementRequest(handler, http.MethodGet, path, nil, cookie)
+				var result struct {
+					Item *struct {
+						Rules string `json:"entry_acl_rules"`
+					} `json:"item"`
+				}
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Item == nil || result.Item.Rules != wantRules {
+					t.Fatalf("GET returned %d, %s, want rules %q", rec.Code, rec.Body, wantRules)
+				}
+			}
+			checkRead("")
+			const rules = "192.0.2.1"
+			post := managementRequest(handler, http.MethodPost, path, url.Values{"entry_acl_rules": {rules}}, cookie)
+			var saved struct{ Status int }
+			if post.Code != http.StatusOK || json.Unmarshal(post.Body.Bytes(), &saved) != nil || saved.Status != 1 {
+				t.Fatalf("POST returned %d, %s", post.Code, post.Body)
+			}
+			checkRead(rules)
+
+			for _, method := range []string{http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions, http.MethodTrace, http.MethodConnect, "CUSTOM"} {
+				for _, sessionCookie := range []*http.Cookie{nil, cookie} {
+					rec := managementRequest(handler, method, path, nil, sessionCookie)
+					if allow := rec.Header().Get("Allow"); rec.Code != http.StatusMethodNotAllowed || allow != "GET, POST" {
+						t.Errorf("%s (authenticated=%t) returned %d, Allow=%q", method, sessionCookie != nil, rec.Code, allow)
+					}
+				}
+			}
+			checkRead(rules)
+		})
+	}
+}
+
 func TestManagementLogout(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "conf"), 0700); err != nil {
