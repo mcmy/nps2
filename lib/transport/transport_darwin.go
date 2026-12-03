@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net"
 	"strconv"
@@ -84,16 +85,19 @@ func GetAddress(conn net.Conn) (string, error) {
 		return "", fmt.Errorf("failed to get redirected address: %v", errno)
 	}
 
-	odPort := nl.rdxport
+	return pfDestination(nl.af, nl.rdaddr, nl.rdxport), nil
+}
+
+func pfDestination(family uint8, address [16]byte, port [4]byte) string {
 	var odIP net.IP
-	switch nl.af {
+	switch family {
 	case syscall.AF_INET:
 		odIP = make(net.IP, net.IPv4len)
-		copy(odIP, nl.rdaddr[:net.IPv4len])
+		copy(odIP, address[:net.IPv4len])
 	case syscall.AF_INET6:
 		odIP = make(net.IP, net.IPv6len)
-		copy(odIP, nl.rdaddr[:])
+		copy(odIP, address[:])
 	}
 
-	return common.BuildAddress(odIP.String(), strconv.Itoa(int(odPort[0]<<8|odPort[1]))), nil
+	return common.BuildAddress(odIP.String(), strconv.Itoa(int(binary.BigEndian.Uint16(port[:2]))))
 }
