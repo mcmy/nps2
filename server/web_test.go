@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -82,6 +83,75 @@ func TestStartNPSReportsBadWebCertificateWithoutRegistration(t *testing.T) {
 	}
 	if _, ok := RunList.Load(0); ok {
 		t.Fatal("StartNPS() registered a failed service")
+	}
+}
+
+func TestWebServerAdminListenerAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		adminAddr    string
+		host         string
+		separatePort bool
+	}{
+		{"BracketedIPv6", "[::1]", "::1", true},
+		{"BracketedIPv6WithZone", "[::1%0]", "::1", true},
+		{"BareIPv6", "::1", "::1", true},
+		{"IPv4", "127.0.0.1", "127.0.0.1", true},
+		{"FullIPv6Address", "[::1]:0", "::1", false},
+		{"FullIPv4Address", "127.0.0.1:0", "127.0.0.1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := net.ParseIP(tc.host)
+			probe, err := net.ListenTCP("tcp", &net.TCPAddr{IP: ip})
+			if ip.To4() == nil && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+				t.Skipf("IPv6 loopback unavailable: %v", err)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			adminPort := 0
+			if tc.separatePort {
+				adminPort = probe.Addr().(*net.TCPAddr).Port
+			}
+			if err := probe.Close(); err != nil {
+				t.Fatal(err)
+			}
+			configureWebTestPorts(t, 0, adminPort)
+			beego.BConfig.Listen.AdminAddr = tc.adminAddr
+
+			s := NewWebServer(nil)
+			t.Cleanup(func() { _ = s.Close() })
+			if err := s.Prepare(); err != nil {
+				t.Fatalf("Prepare() error = %v", err)
+			}
+			if len(s.endpoints) == 0 || s.endpoints[0].name != "admin" {
+				t.Fatal("Prepare() did not create an admin listener")
+			}
+			addr := s.endpoints[0].listener.Addr().(*net.TCPAddr)
+			if !addr.IP.Equal(ip) || addr.Port == 0 || (tc.separatePort && addr.Port != adminPort) {
+				t.Fatalf("admin listener address = %s with AdminAddr %q and AdminPort %d", addr, tc.adminAddr, adminPort)
+			}
+		})
+	}
+}
+
+func TestWebServerRejectsInvalidBracketedAdminAddress(t *testing.T) {
+	probe := listenWebTestPort(t)
+	adminPort := probe.Addr().(*net.TCPAddr).Port
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"[]", "[localhost]", "[127.0.0.1]", "[::1"} {
+		t.Run(addr, func(t *testing.T) {
+			configureWebTestPorts(t, 0, adminPort)
+			beego.BConfig.Listen.AdminAddr = addr
+
+			s := NewWebServer(nil)
+			t.Cleanup(func() { _ = s.Close() })
+			if err := s.Prepare(); err == nil || !strings.Contains(err.Error(), "admin listener") {
+				t.Fatalf("Prepare() error = %v, want admin listener error", err)
+			}
+		})
 	}
 }
 

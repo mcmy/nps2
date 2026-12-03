@@ -10,9 +10,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -215,6 +217,14 @@ func (s *WebServer) Prepare() (err error) {
 	if cfg.EnableAdmin {
 		addr := cfg.AdminAddr
 		if cfg.AdminPort != 0 {
+			if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+				host := addr[1 : len(addr)-1]
+				ip, parseErr := netip.ParseAddr(host)
+				if parseErr != nil || !ip.Is6() {
+					return fmt.Errorf("admin listener: invalid bracketed IPv6 address %q", addr)
+				}
+				addr = host
+			}
 			addr = net.JoinHostPort(addr, strconv.Itoa(cfg.AdminPort))
 		}
 		listener, err := net.Listen("tcp", addr)
