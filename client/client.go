@@ -461,17 +461,18 @@ func (s *TRPClient) handleChan(src net.Conn, bridgeStream bool) {
 	lk.Host = common.FormatAddress(lk.Host)
 	//connect to target if conn type is tcp or udp
 	var targetConn net.Conn
+	dialer := net.Dialer{Timeout: lk.Option.Timeout}
+	if bridgeStream {
+		dialer.Control = rate.TCPControl(lk.Ingress)
+	}
 	if LocalIPForward && s.localIP != "" && common.IsPublicHost(lk.Host) {
-		dialer := net.Dialer{Timeout: lk.Option.Timeout}
 		if lk.ConnType == "udp" {
 			dialer.LocalAddr = common.BuildUDPBindAddr(s.localIP)
 		} else {
 			dialer.LocalAddr = common.BuildTCPBindAddr(s.localIP)
 		}
-		targetConn, err = dialer.DialContext(s.ctx, lk.ConnType, lk.Host)
-	} else {
-		targetConn, err = net.DialTimeout(lk.ConnType, lk.Host, lk.Option.Timeout)
 	}
+	targetConn, err = dialer.DialContext(s.ctx, lk.ConnType, lk.Host)
 	if err != nil {
 		logs.Warn("connect to %s error %v", lk.Host, err)
 		_ = src.Close()

@@ -1,12 +1,13 @@
 package file
 
 import (
-	"github.com/mcmy/nps2/lib/rate"
 	"io"
 	"net"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/mcmy/nps2/lib/rate"
 )
 
 func TestClientIngressHotUpdate(t *testing.T) {
@@ -86,5 +87,24 @@ func TestClientIngressClearPreservesTaskBudget(t *testing.T) {
 	}
 	if len(snapshot) != 2 || snapshot[0].BytesPerSecond != 64*1024 || len(task.IngressPolicy("upload")) != 1 {
 		t.Fatal("remote policy changed in flight")
+	}
+}
+
+func TestClientLinkIngressAdvertisesOnlyFixedTaskBudget(t *testing.T) {
+	source := &Client{Id: 7}
+	target := &Client{Id: 9}
+	task := &Tunnel{Id: 8, Client: source, LinkRateLimit: 256}
+	want := rate.Budget{Key: "link/8/shared", BytesPerSecond: 256 << 10}
+	for _, limit := range []int{64, 1, 0} {
+		source.SetRateLimit(limit)
+		target.SetRateLimit(limit)
+		if policy := task.ClientLinkIngress(target); len(policy) != 1 || policy[0] != want {
+			t.Fatalf("client limit %d: NPC ingress policy = %+v, want %+v", limit, policy, want)
+		}
+	}
+	task.LinkRateLimit = 0
+	source.SetRateLimit(1)
+	if policy := task.ClientLinkIngress(target); len(policy) != 0 {
+		t.Fatalf("NPC ingress policy without link limit = %+v, want empty", policy)
 	}
 }

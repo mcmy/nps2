@@ -15,7 +15,7 @@ func testPacedPipe(t *testing.T, writes bool) (*pacedConn, net.Conn) {
 	t.Helper()
 	var registry IngressRegistry
 	raw, peer := net.Pipe()
-	c := registry.Wrap(raw, []Budget{{Key: "client", BytesPerSecond: 1000}, {Key: "task", BytesPerSecond: 1000}}, writes, false).(*pacedConn)
+	c := registry.Wrap(raw, []Budget{{Key: "client", BytesPerSecond: 4000}, {Key: "task", BytesPerSecond: 4000}}, writes, false).(*pacedConn)
 	t.Cleanup(func() { c.Close(); peer.Close() })
 	return c, peer
 }

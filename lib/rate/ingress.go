@@ -58,30 +58,43 @@ type IngressRegistry struct {
 
 type ingressBucket struct {
 	*Rate
-	live           *LiveBudget
-	refs           int
-	smallReadUntil atomic.Int64
+	live *LiveBudget
+	refs int
 }
 
 type Ingress struct {
-	buckets          []*ingressBucket
-	chunk            int
-	interactiveChunk int
+	buckets []*ingressBucket
+	readCap int // Optional maximum requested by WrapStreamReader.
 }
 
-var streamClock = time.Now()
-
-// Short reservations reduce head-of-line delay while interactive traffic is
-// active on a shared budget. Bulk-only streams keep their larger reads.
-func (i *Ingress) streamReadSize() int {
-	size := i.chunkSize()
-	if i.interactiveChunk > 0 {
-		now := time.Since(streamClock).Nanoseconds()
-		for _, b := range i.buckets {
-			if b.smallReadUntil.Load() > now {
-				return min(size, i.interactiveChunk)
-			}
+// Return the currently effective limit, including live configuration changes.
+func (i *Ingress) limit() int64 {
+	var limit int64
+	for _, slot := range i.buckets {
+		if n := slot.current().Limit(); n > 0 && (limit == 0 || n < limit) {
+			limit = n
 		}
+	}
+	return limit
+}
+
+// Bound the time that each busy stream can reserve ahead of a new arrival.
+// The bound also applies before the first short read on a quiet connection.
+func streamChunk(limit int64) int {
+	const maxChunk = 32 << 10
+	if limit <= 0 {
+		return maxChunk
+	}
+	return int(max(int64(1), min(int64(maxChunk), limit/500))) // 2 ms of data
+}
+
+// StreamChunk returns the current maximum TCP reservation in bytes.
+func (r *Rate) StreamChunk() int { return streamChunk(r.Limit()) }
+
+func (i *Ingress) chunk(limit int64) int {
+	size := streamChunk(limit)
+	if i.readCap > 0 {
+		return min(size, i.readCap)
 	}
 	return size
 }
@@ -105,18 +118,6 @@ func (i *Ingress) Limited() bool {
 	return false
 }
 
-func (i *Ingress) chunkSize() int {
-	chunk := i.chunk
-	for _, b := range i.buckets {
-		if b.live != nil {
-			if limit := b.current().Limit(); limit > 0 {
-				chunk = min(chunk, int(max(int64(1), min(int64(chunk), limit/50))))
-			}
-		}
-	}
-	return chunk
-}
-
 func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
 	if len(policy) == 0 {
 		return nil, func() {}
@@ -126,7 +127,7 @@ func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
 	if r.buckets == nil {
 		r.buckets = make(map[string]*ingressBucket)
 	}
-	i := &Ingress{chunk: 32 << 10}
+	i := &Ingress{}
 	var keys []string
 	for _, b := range policy {
 		if b.live != nil {
@@ -146,7 +147,6 @@ func (r *IngressRegistry) Acquire(policy []Budget) (*Ingress, func()) {
 		slot.refs++
 		i.buckets = append(i.buckets, slot)
 		keys = append(keys, b.Key)
-		i.chunk = min(i.chunk, int(min(int64(32<<10), max(int64(1), b.BytesPerSecond/50))))
 	}
 	if len(i.buckets) == 0 {
 		return nil, func() {}
@@ -210,26 +210,44 @@ type pacedConn struct {
 	readMu          sync.Mutex
 	pending         []byte
 	pendingErr      error
+	socket          *receiveWindow
 }
 
 func (r *IngressRegistry) Wrap(c net.Conn, policy []Budget, writes, packets bool) net.Conn {
 	return r.wrap(c, policy, writes, packets, 0)
 }
 
-// WrapStreamReader uses shorter reservations while small reads are active on
-// the same budget. A zero cap uses the normal ingress chunk size.
-func (r *IngressRegistry) WrapStreamReader(c net.Conn, policy []Budget, maxRead int) net.Conn {
-	return r.wrap(c, policy, false, false, maxRead)
-}
-
-func (r *IngressRegistry) wrap(c net.Conn, policy []Budget, writes, packets bool, maxRead int) net.Conn {
+func (r *IngressRegistry) wrap(c net.Conn, policy []Budget, writes, packets bool, readCap int) net.Conn {
 	i, release := r.Acquire(policy)
 	if i == nil {
 		return c
 	}
-	i.interactiveChunk = maxRead
+
+	i.readCap = readCap
 	ctx, cancel := context.WithCancel(context.Background())
-	return &pacedConn{Conn: c, ingress: i, ctx: ctx, cancel: cancel, release: release, writes: writes, packets: packets}
+	pc := &pacedConn{Conn: c, ingress: i, ctx: ctx, cancel: cancel, release: release, writes: writes, packets: packets}
+	if !writes && !packets {
+		var tcp *net.TCPConn
+		switch c := c.(type) {
+		case *net.TCPConn:
+			tcp = c
+		case interface{ TCPReceiveConn() *net.TCPConn }:
+			tcp = c.TCPReceiveConn()
+		}
+		if tcp != nil {
+			pc.socket = newReceiveWindow(tcp)
+			if pc.socket != nil {
+				pc.socket.update(i.limit())
+			}
+		}
+	}
+	return pc
+}
+
+// WrapStreamReader also accepts an explicit upper bound for stream reads.
+// Use Wrap to derive the reservation size entirely from the active budgets.
+func (r *IngressRegistry) WrapStreamReader(c net.Conn, policy []Budget, maxRead int) net.Conn {
+	return r.wrap(c, policy, false, false, maxRead)
 }
 
 func (c *pacedConn) wait(n int, paid []*Rate) ([]*Rate, error) {
@@ -349,7 +367,7 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 	defer c.readMu.Unlock()
 	var charged [2]*Rate
 	if len(c.pending) > 0 {
-		n := min(len(p), len(c.pending))
+		n := min(len(p), len(c.pending), c.ingress.chunk(c.ingress.limit()))
 		if _, err := c.wait(n, charged[:0]); err != nil {
 			return 0, err
 		}
@@ -362,20 +380,24 @@ func (c *pacedConn) Read(p []byte) (int, error) {
 		c.pending, c.pendingErr = nil, nil
 		return n, err
 	}
-	n, err := c.Conn.Read(p[:min(len(p), c.ingress.streamReadSize())])
+	limit := c.ingress.limit()
+	if c.socket != nil {
+		c.socket.update(limit)
+	}
+	n, err := c.Conn.Read(p[:min(len(p), c.ingress.chunk(limit))])
 	if n > 0 {
-		// Briefly share the small-read hint with bulk readers on this budget.
-		// Only count reads well below the cap so full chunks cannot renew it.
-		if n <= min(256, c.ingress.interactiveChunk/2) {
-			until := int64(time.Since(streamClock) + 100*time.Millisecond)
-			for _, b := range c.ingress.buckets {
-				b.smallReadUntil.Store(until)
-			}
+		// A live limit can drop while the underlying Read is blocked.
+		if cap := c.ingress.chunk(c.ingress.limit()); n > cap {
+			c.pending = append([]byte(nil), p[cap:n]...)
+			c.pendingErr, err = err, nil
+			n = cap
 		}
 		if _, waitErr := c.wait(n, charged[:0]); waitErr != nil {
 			if errors.Is(waitErr, os.ErrDeadlineExceeded) {
-				c.pending = append([]byte(nil), p[:n]...)
-				c.pendingErr = err
+				c.pending = append(append([]byte(nil), p[:n]...), c.pending...)
+				if err != nil {
+					c.pendingErr = err
+				}
 			}
 			return 0, waitErr
 		}
@@ -388,7 +410,7 @@ func (c *pacedConn) Write(p []byte) (int, error) {
 	}
 	total := 0
 	for len(p) > 0 {
-		chunk := p[:min(len(p), c.ingress.chunkSize())]
+		chunk := p[:min(len(p), c.ingress.chunk(c.ingress.limit()))]
 		var charged [2]*Rate
 		paid, err := c.wait(len(chunk), charged[:0])
 		if err != nil {

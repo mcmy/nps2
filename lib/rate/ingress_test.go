@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -61,15 +62,15 @@ func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
 	var registry IngressRegistry
 	raw, peer := net.Pipe()
 	defer peer.Close()
-	const maxRead = 128
+	const maxRead = 524
 	policy := []Budget{{Key: "task", BytesPerSecond: 256 << 10}}
-	c := registry.WrapStreamReader(raw, policy, maxRead)
+	c := registry.Wrap(raw, policy, false, false)
 	defer c.Close()
 	other, release := registry.Acquire(policy)
 	defer release()
-	other.interactiveChunk = maxRead
-	if got := other.streamReadSize(); got != other.chunk {
-		t.Fatalf("bulk-only read size = %d, want %d", got, other.chunk)
+
+	if got := other.chunk(other.limit()); got != maxRead {
+		t.Fatalf("bulk-only read size = %d, want %d", got, maxRead)
 	}
 	if err := c.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -82,7 +83,7 @@ func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
 	if n, err := c.Read(buf); err != nil || n != 1 || buf[0] != 42 {
 		t.Fatalf("short read = %d, %v (first byte %d)", n, err, buf[0])
 	}
-	if got := other.streamReadSize(); got != maxRead {
+	if got := other.chunk(other.limit()); got != maxRead {
 		t.Fatalf("shared read size after a small read = %d, want %d", got, maxRead)
 	}
 	for range 2 {
@@ -90,8 +91,36 @@ func TestIngressStreamReaderCapsBulkAndReturnsShortReads(t *testing.T) {
 			t.Fatalf("bulk read = %d, %v, want %d bytes", n, err, maxRead)
 		}
 	}
-	other.buckets[0].smallReadUntil.Store(time.Since(streamClock).Nanoseconds() - 1)
-	if got := other.streamReadSize(); got != other.chunk {
-		t.Fatalf("read size after interactive traffic subsides = %d, want %d", got, other.chunk)
-	}
+}
+
+// A sparse interactive stream must not need a warm-up packet to compete
+// with bulk writers that already occupy the shared budget.
+func TestSparseWriteAlongsideSaturatedStreams(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var registry IngressRegistry
+		policy := []Budget{{Key: "task", BytesPerSecond: 256 << 10}}
+		newStream := func() net.Conn {
+			raw, peer := net.Pipe()
+			c := registry.Wrap(raw, policy, true, false)
+			go func() { _, _ = io.Copy(io.Discard, peer); _ = peer.Close() }()
+			return c
+		}
+		for range 4 {
+			bulk := newStream()
+			defer bulk.Close()
+			go func() { _, _ = bulk.Write(make([]byte, 128<<10)) }()
+		}
+		probe := newStream()
+		defer probe.Close()
+		for range 3 {
+			time.Sleep(160 * time.Millisecond)
+			start := time.Now()
+			if _, err := probe.Write(make([]byte, 32)); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); d > 12*time.Millisecond {
+				t.Fatalf("32 bytes waited %v behind four busy writers", d)
+			}
+		}
+	})
 }

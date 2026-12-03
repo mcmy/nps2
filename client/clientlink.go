@@ -6,9 +6,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/mcmy/nps2/lib/common"
@@ -29,14 +30,24 @@ func (s *TRPClient) handleClientLinkCommand(raw net.Conn, kind string) {
 	case conn.ClientLinkListen:
 		var request conn.ClientLinkListener
 		if err := auth.Receive(raw, kind, &request); err == nil {
+			request.Ingress = clientLinkTaskIngress(request.Ingress)
 			s.serveClientLink(raw, auth, request)
 		}
 	case conn.ClientLinkDial:
 		var request conn.ClientLinkTarget
 		if err := auth.Receive(raw, kind, &request); err == nil {
+			request.Ingress = clientLinkTaskIngress(request.Ingress)
 			s.dialClientLink(raw, auth, request)
 		}
 	}
+}
+
+// Older servers included client rate snapshots in the lease. Their relay
+// already enforces the live limits, so only retain the fixed ingress budgets.
+func clientLinkTaskIngress(policy []rate.Budget) []rate.Budget {
+	return slices.DeleteFunc(policy, func(budget rate.Budget) bool {
+		return strings.HasPrefix(budget.Key, "client/")
+	})
 }
 
 func (s *TRPClient) dialClientLink(raw net.Conn, auth *conn.ClientLinkAuth, request conn.ClientLinkTarget) {
@@ -51,7 +62,7 @@ func (s *TRPClient) dialClientLink(raw net.Conn, auth *conn.ClientLinkAuth, requ
 		_ = auth.SendStatus(raw, conn.ClientLinkDial, err)
 		return
 	}
-	dialer := net.Dialer{}
+	dialer := net.Dialer{Control: rate.TCPControl(request.Ingress)}
 	target, err := dialer.DialContext(setup, request.Network, address)
 	if err != nil {
 		_ = auth.SendStatus(raw, conn.ClientLinkDial, err)
@@ -141,16 +152,7 @@ func listenClientLink(request conn.ClientLinkListener) (net.Listener, *net.UDPCo
 
 	var tcp net.Listener
 	if wantTCP {
-		var config net.ListenConfig
-		if size, _ := clientLinkTCPBuffers(ip, request.Ingress); size > 0 {
-			config.Control = func(_, _ string, raw syscall.RawConn) error {
-				return raw.Control(func(fd uintptr) {
-					if err := setReceiveBuffer(fd, size); err != nil {
-						logs.Trace("clientlink TCP receive buffer: %v", err)
-					}
-				})
-			}
-		}
+		config := net.ListenConfig{Control: rate.TCPControl(request.Ingress)}
 		tcp, err = config.Listen(context.Background(), common.CONN_TCP+family, address)
 		if err != nil {
 			return nil, nil, err
@@ -174,29 +176,7 @@ func listenClientLink(request conn.ClientLinkListener) (net.Listener, *net.UDPCo
 	return tcp, udp, nil
 }
 
-// A local producer can queue seconds of data before a slow relay
-// starts. Set the listener window before the handshake. Leave fast paths
-// and non-loopback paths eligible for kernel receive-window autotuning.
-func clientLinkTCPBuffers(ip net.IP, policy []rate.Budget) (receiveBuffer, maxRead int) {
-	if !ip.IsLoopback() {
-		return 0, 0
-	}
-	var limit int64
-	for _, b := range policy {
-		if b.Key != "" && b.BytesPerSecond > 0 && (limit == 0 || b.BytesPerSecond < limit) {
-			limit = b.BytesPerSecond
-		}
-	}
-	if limit == 0 || limit > 1<<20 {
-		return 0, 0
-	}
-	// Allow roughly 80 ms of input, with a floor for small bursts.
-	// Reserve up to 8 ms per read so a busy stream leaves room for small reads.
-	return int(max(int64(16<<10), 4*(limit/50))), int(max(int64(1), limit/125))
-}
-
 func (s *TRPClient) serveClientLinkTCP(ctx context.Context, listener net.Listener, request conn.ClientLinkListener) {
-	_, maxRead := clientLinkTCPBuffers(listener.Addr().(*net.TCPAddr).IP, request.Ingress)
 	// Leave excess requests in the kernel backlog while bridge handshakes are pending.
 	pending := make(chan struct{}, 64)
 	for {
@@ -217,7 +197,7 @@ func (s *TRPClient) serveClientLinkTCP(ctx context.Context, listener net.Listene
 				return
 			}
 			defer data.Close()
-			source = s.ingress.WrapStreamReader(source, request.Ingress, maxRead)
+			source = s.ingress.Wrap(source, request.Ingress, false, false)
 			relayClientLink(ctx, source, data, common.CONN_TCP)
 		}()
 	}

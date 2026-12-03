@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,11 +44,29 @@ func NewConn(conn net.Conn) *Conn {
 	}
 }
 
+// TCPReceiveConn exposes the direct TCP socket for receive-window tuning.
+func (s *Conn) TCPReceiveConn() *net.TCPConn {
+	tcp, _ := s.Conn.(*net.TCPConn)
+	return tcp
+}
+
 func (s *Conn) SetRb(rbs ...[]byte) *Conn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, rb := range rbs {
 		if len(rb) > 0 {
 			s.rbs = append(s.rbs, rb)
 		}
+	}
+	return s
+}
+
+// PrependRb replays bytes before any data already buffered for reads.
+func (s *Conn) PrependRb(rb []byte) *Conn {
+	if len(rb) > 0 {
+		s.mu.Lock()
+		s.rbs = slices.Insert(s.rbs, 0, rb)
+		s.mu.Unlock()
 	}
 	return s
 }
@@ -60,29 +79,25 @@ func (s *Conn) OnClose(fn func(*Conn)) *Conn {
 	return s
 }
 
-func (s *Conn) readRequest(buf []byte) (n int, err error) {
-	var rd int
-	for {
-		rd, err = s.Read(buf[n:])
-		if err != nil {
-			return
-		}
+func (s *Conn) readRequest(buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		rd, err := s.Read(buf[n:])
+		start := max(0, n-len(requestEndBytes)+1)
 		n += rd
-		if n < 4 {
-			continue
+		if idx := bytes.Index(buf[start:n], requestEndBytes); idx >= 0 {
+			end := start + idx + len(requestEndBytes)
+			s.PrependRb(buf[end:n])
+			return end, nil
 		}
-		if bytes.Equal(buf[n-4:n], requestEndBytes) {
-			return
-		}
-		// buf is full, can't contain the request
-		if n == cap(buf) {
-			err = io.ErrUnexpectedEOF
-			return
+		if err != nil {
+			return n, err
 		}
 	}
+	return n, io.ErrUnexpectedEOF
 }
 
-// GetHost get host 、connection type、method...from connection
+// GetHost parses the first HTTP request header and keeps any read-ahead data buffered.
 func (s *Conn) GetHost() (method, address string, rb []byte, r *http.Request, err error) {
 	var b [32 * 1024]byte
 	var n int
@@ -333,11 +348,8 @@ func (s *Conn) Close() error {
 				h(s)
 			}()
 		}
-		for i := range s.rbs {
-			s.rbs[i] = nil
-		}
-		s.rbs = nil
 		s.mu.Lock()
+		s.rbs = nil
 		if s.wBuf != nil {
 			s.wBuf.Reset()
 		}
@@ -383,11 +395,15 @@ func (s *Conn) BufferWrite(b []byte) (int, error) {
 }
 
 func (s *Conn) FlushBuf() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.flushBufLocked()
+}
+
+func (s *Conn) flushBufLocked() error {
 	if s.IsClosed() {
 		return errors.New("connection closed")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.wBuf == nil || s.wBuf.Len() == 0 {
 		return nil
 	}
@@ -398,7 +414,9 @@ func (s *Conn) FlushBuf() error {
 
 // read
 func (s *Conn) Read(b []byte) (n int, err error) {
-	if err = s.FlushBuf(); err != nil {
+	s.mu.Lock()
+	if err = s.flushBufLocked(); err != nil {
+		s.mu.Unlock()
 		return 0, err
 	}
 
@@ -418,9 +436,11 @@ func (s *Conn) Read(b []byte) (n int, err error) {
 				s.rbs = nil
 			}
 		}
+		s.mu.Unlock()
 		return n, nil
 	}
 
+	s.mu.Unlock()
 	return s.Conn.Read(b)
 }
 

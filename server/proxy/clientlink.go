@@ -239,7 +239,7 @@ func checkClientLinkFlow(flow *file.Flow, label string, now time.Time) error {
 }
 
 func (s *ClientLinkServer) relay(ctx context.Context, incoming net.Conn, network, remote string) {
-	defer incoming.Close()
+	defer func() { _ = incoming.Close() }()
 	if s.committed != nil {
 		select {
 		case <-s.committed:
@@ -273,7 +273,12 @@ func (s *ClientLinkServer) relay(ctx context.Context, incoming net.Conn, network
 		logs.Trace("clientlink task %d dial target %d: %v", s.task.Id, target.Id, err)
 		return
 	}
+	udp := network == common.CONN_UDP
+	policy := []rate.Budget{source.LocalIngressBudget(), target.LocalIngressBudget()}
+	incoming = rate.ServerIngress.Wrap(incoming, policy, false, udp)
+	outgoing = rate.ServerIngress.Wrap(outgoing, policy, false, udp)
 	defer outgoing.Close()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
@@ -282,7 +287,6 @@ func (s *ClientLinkServer) relay(ctx context.Context, incoming net.Conn, network
 	})
 	defer stop()
 
-	udp := network == common.CONN_UDP
 	limits := [...]*rate.Rate{source.Rate, target.Rate, s.limiter}
 	flows := [...]*file.Flow{s.task.Flow, source.Flow, target.Flow}
 	var done sync.WaitGroup
@@ -302,59 +306,84 @@ func (s *ClientLinkServer) relay(ctx context.Context, incoming net.Conn, network
 	done.Wait()
 }
 
+func clientLinkTCPChunk(size int, limits [3]*rate.Rate) int {
+	for _, limiter := range limits {
+		size = min(size, limiter.StreamChunk())
+	}
+	return size
+}
+
 func copyClientLink(ctx context.Context, dst io.Writer, src io.Reader, udp, towardTarget bool, limits [3]*rate.Rate, flows [3]*file.Flow) error {
-	taskFlow, sourceFlow, targetFlow := flows[0], flows[1], flows[2]
 	buf := common.BufPool.Get()
 	defer common.BufPool.Put(buf)
-	if !udp {
-		buf = buf[:common.PoolSizeCopy]
-	}
 	for ctx.Err() == nil {
-		n, readErr := src.Read(buf)
-		if udp && readErr != nil {
-			return readErr
+		readSize := len(buf)
+		if !udp {
+			readSize = clientLinkTCPChunk(common.PoolSizeCopy, limits)
 		}
-		if n > 0 || udp {
-			for i, limiter := range limits {
-				if err := limiter.GetContext(ctx, int64(n)); err != nil {
-					for _, charged := range limits[:i] {
-						charged.ReturnBucket(int64(n))
-					}
-					return err
-				}
+		n, readErr := src.Read(buf[:readSize])
+		if udp {
+			if readErr != nil {
+				return readErr
 			}
-			written, err := dst.Write(buf[:n])
-			if written < n {
-				for _, limiter := range limits {
-					limiter.ReturnBucket(int64(n - written))
-				}
-			}
-			count := int64(written)
-			if towardTarget {
-				taskFlow.Add(count, 0)
-				sourceFlow.Add(0, count)
-				targetFlow.Add(count, 0)
-			} else {
-				taskFlow.Add(0, count)
-				sourceFlow.Add(count, 0)
-				targetFlow.Add(0, count)
-			}
-			now := time.Now()
-			for i, label := range [3]string{"Task", "Source client", "Target client"} {
-				if limitErr := checkClientLinkFlow(flows[i], label, now); limitErr != nil {
-					return limitErr
-				}
-			}
-			if err != nil {
+			if err := writeClientLink(ctx, dst, buf[:n], towardTarget, limits, flows); err != nil {
 				return err
 			}
-			if written != n {
-				return io.ErrShortWrite
+			continue
+		}
+		for data := buf[:n]; len(data) > 0; {
+			// A live limit can change while the previous read is blocked.
+			size := clientLinkTCPChunk(len(data), limits)
+			if err := writeClientLink(ctx, dst, data[:size], towardTarget, limits, flows); err != nil {
+				return err
 			}
+			data = data[size:]
 		}
 		if readErr != nil {
 			return readErr
 		}
 	}
 	return ctx.Err()
+}
+
+func writeClientLink(ctx context.Context, dst io.Writer, data []byte, towardTarget bool, limits [3]*rate.Rate, flows [3]*file.Flow) error {
+	n := len(data)
+	for i, limiter := range limits {
+		if err := limiter.GetContext(ctx, int64(n)); err != nil {
+			for _, charged := range limits[:i] {
+				charged.ReturnBucket(int64(n))
+			}
+			return err
+		}
+	}
+	written, err := dst.Write(data)
+	if written < n {
+		for _, limiter := range limits {
+			limiter.ReturnBucket(int64(n - written))
+		}
+	}
+	taskFlow, sourceFlow, targetFlow := flows[0], flows[1], flows[2]
+	count := int64(written)
+	if towardTarget {
+		taskFlow.Add(count, 0)
+		sourceFlow.Add(0, count)
+		targetFlow.Add(count, 0)
+	} else {
+		taskFlow.Add(0, count)
+		sourceFlow.Add(count, 0)
+		targetFlow.Add(0, count)
+	}
+	now := time.Now()
+	for i, label := range [3]string{"Task", "Source client", "Target client"} {
+		if limitErr := checkClientLinkFlow(flows[i], label, now); limitErr != nil {
+			return limitErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if written != n {
+		return io.ErrShortWrite
+	}
+	return nil
 }

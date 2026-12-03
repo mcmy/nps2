@@ -24,8 +24,11 @@ func TestClientLinkTCPInheritsListenerReceiveBuffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sockErr error
+	// 256 KiB/s needs 80 ms of receive capacity. Linux doubles the
+	// setsockopt value, so convert the target to the units the kernel accepts.
+	const window = (256 << 10) * 80 / 1000
 	if err := raw.Control(func(fd uintptr) {
-		sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 20968)
+		sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, window/2)
 	}); err != nil || sockErr != nil {
 		t.Fatalf("set reference receive buffer: %v, %v", err, sockErr)
 	}

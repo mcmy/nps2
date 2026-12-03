@@ -59,7 +59,8 @@ func (s *TunnelModeServer) Prepare() error {
 	}
 	s.address = common.BuildAddress(s.Task.ServerIp, strconv.Itoa(s.Task.Port))
 	var err error
-	s.listener, err = net.Listen("tcp", s.address)
+	config := net.ListenConfig{Control: rate.TCPControl(s.Task.LocalIngressPolicy("upload"))}
+	s.listener, err = config.Listen(context.Background(), "tcp", s.address)
 	return err
 }
 
@@ -178,8 +179,10 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 	logs.Debug("http proxy request, client=%d method=%s, host=%s, url=%s, remote address=%s, target=%s", s.Task.Client.Id, r.Method, r.Host, r.URL.RequestURI(), remoteAddr, addr)
 	if r.Method == http.MethodConnect {
 		_, _ = c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
-		return s.DealClient(c, s.Task.Client, addr, nil, common.CONN_TCP, nil, []*file.Flow{s.Task.Flow, s.Task.Client.Flow}, 0, s.Task.Target.LocalProxy, s.Task)
+		// Keep any bytes after the CONNECT header in the paced tunnel reader.
+		return s.DealClient(conn.NewConn(c), s.Task.Client, addr, nil, common.CONN_TCP, nil, []*file.Flow{s.Task.Flow, s.Task.Client.Flow}, 0, s.Task.Target.LocalProxy, s.Task)
 	}
+	isServer := s.Bridge.IsServer()
 	var server *http.Server
 
 	transport := &http.Transport{
@@ -193,6 +196,7 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 			}
 			isLocal := s.AllowLocalProxy && s.Task.Target.LocalProxy || s.Task.Client.Id < 0
 			link := conn.NewLink("tcp", addr, s.Task.Client.Cnf.Crypt, s.Task.Client.Cnf.Compress, remoteAddr, isLocal)
+			link.Ingress = s.DownloadIngress(s.Task, isLocal)
 			target, err := s.Bridge.SendLinkInfo(s.Task.Client.Id, link, nil)
 			if err != nil {
 				logs.Trace("DialContext: connection to host %s (target %s) failed: %v", r.Host, addr, err)
@@ -200,7 +204,16 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 			}
 			rawConn := conn.GetConn(target, link.Crypt, link.Compress, s.Task.Client.Rate, true, isLocal)
 			rawConn = rate.NewDirectionalRateConn(rawConn, s.Task.RateIn, s.Task.RateOut)
-			return conn.NewFlowConn(rawConn, s.Task.Flow, s.Task.Client.Flow), nil
+			var upstream net.Conn = conn.NewFlowConn(rawConn, s.Task.Flow, s.Task.Client.Flow)
+			if !isServer {
+				policy := s.Task.LocalIngressPolicy("upload")
+				if link.Option.IngressAck {
+					// Secret links return the destination's upload policy in the ACK.
+					policy = link.Ingress
+				}
+				upstream = rate.ServerIngress.Wrap(upstream, policy, true, false)
+			}
+			return upstream, nil
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -246,7 +259,12 @@ func ProcessHttp(c *conn.Conn, s *TunnelModeServer) error {
 			//go server.Close()
 		},
 	}
-	listener := conn.NewOneConnListener(c.SetRb(rb))
+	var frontend net.Conn = c.PrependRb(rb)
+	if isServer {
+		// Include the pre-read header in the same upload budget as the body.
+		frontend = rate.ServerIngress.Wrap(frontend, s.Task.LocalIngressPolicy("upload"), false, false)
+	}
+	listener := conn.NewOneConnListener(frontend)
 	var shutdownTimerMu sync.Mutex
 	var shutdownTimer *time.Timer
 	defer func() {

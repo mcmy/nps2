@@ -98,7 +98,8 @@ func (s *Bridge) SendLinkInfo(clientId int, link *conn.Link, t *file.Tunnel) (ta
 		if link.ConnType == common.CONN_UDP {
 			network = "udp"
 		}
-		target, err = net.Dial(network, common.FormatAddress(link.Host))
+		dialer := net.Dialer{Control: rate.TCPControl(link.Ingress)}
+		target, err = dialer.Dial(network, common.FormatAddress(link.Host))
 		return
 	}
 

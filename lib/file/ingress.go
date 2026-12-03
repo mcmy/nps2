@@ -11,9 +11,7 @@ func clientBudget(c *Client, local bool) []rate.Budget {
 		return nil
 	}
 	if local {
-		c.Lock()
-		defer c.Unlock()
-		return []rate.Budget{c.localIngressLocked().Budget()}
+		return []rate.Budget{c.LocalIngressBudget()}
 	}
 	c.RLock()
 	defer c.RUnlock()
@@ -21,6 +19,13 @@ func clientBudget(c *Client, local bool) []rate.Budget {
 		return []rate.Budget{{Key: "client/" + strconv.Itoa(c.Id), BytesPerSecond: bps}}
 	}
 	return nil
+}
+
+// LocalIngressBudget is shared by the NPS ingress paths for this client.
+func (c *Client) LocalIngressBudget() rate.Budget {
+	c.Lock()
+	defer c.Unlock()
+	return c.localIngressLocked().Budget()
 }
 
 func (c *Client) localIngressLocked() *rate.LiveBudget {
@@ -80,10 +85,9 @@ func (t *Tunnel) ingressPolicy(dir string, local bool) []rate.Budget {
 	return appendBudget(clientBudget(t.Client, local), "task", t.Id, dir, int64(t.RateLimit)*1024)
 }
 
-func (t *Tunnel) ClientLinkIngress(target *Client) []rate.Budget {
-	b := clientBudget(t.Client, false)
-	if target != nil && target.Id != t.Client.Id {
-		b = append(b, clientBudget(target, false)...)
-	}
-	return appendBudget(b, "link", t.Id, "shared", int64(t.LinkRateLimit)*1024)
+// ClientLinkIngress is the fixed policy for the NPCs on a listener lease.
+// The target argument is retained for callers. NPS applies both clients' live
+// rate limits at the relay.
+func (t *Tunnel) ClientLinkIngress(_ *Client) []rate.Budget {
+	return appendBudget(nil, "link", t.Id, "shared", int64(t.LinkRateLimit)*1024)
 }
