@@ -1,11 +1,7 @@
 name: Build management UI
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'web/ui/**'
-      - .github/workflows/prepare-release.yml
+  workflow_dispatch:
   workflow_call:
     outputs:
       download-ui:

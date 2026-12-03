@@ -7,15 +7,7 @@ on:
         value: ${{ jobs.prepare.outputs.images }}
       archives:
         value: ${{ jobs.prepare.outputs.archives }}
-  push:
-    branches: [main]
-    paths:
-      - go.mod
-      - go.sum
-      - build.assets.sh
-      - .github/workflows/release-archives.yml
-      - .github/release-targets.json
-      - .github/workflows/warm-release-cache.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
