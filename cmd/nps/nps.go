@@ -1,24 +1,26 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/kardianos/service"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/daemon"
-	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/install"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/npsconfig"
 	"github.com/mcmy/nps2/lib/version"
 	"github.com/mcmy/nps2/server"
 	"github.com/mcmy/nps2/server/connection"
@@ -76,28 +78,26 @@ func main() {
 		common.ConfPath = cp
 	}
 
-	if err := beego.LoadAppConfig("ini", filepath.Join(common.GetRunPath(), "conf", "nps.conf")); err != nil {
-		log.Println("load config file error", err.Error())
-		if err := beego.LoadAppConfig("ini", filepath.Join(common.GetAppPath(), "conf", "nps.conf")); err != nil {
-			log.Fatalln("load config file error", err.Error())
-		}
+	configFile := npsconfig.File(common.ConfPath, common.GetRunPath(), common.GetAppPath())
+	if err := npsconfig.Load(configFile); err != nil {
+		log.Fatalf("load configuration %s: %v", configFile, err)
 	}
 
-	pprofIp := beego.AppConfig.String("pprof_ip")
+	pprofIp := beego.AppConfig.DefaultString("pprof_ip", "")
 	pprofPort := beego.AppConfig.DefaultString("pprof_port", "0")
 	if pprofPort != "0" {
 		pprofAddr := common.BuildAddress(pprofIp, pprofPort)
 		common.InitPProfByAddr(pprofAddr)
 	}
 
-	err := common.SetTimezone(beego.AppConfig.String("timezone"))
+	err := common.SetTimezone(beego.AppConfig.DefaultString("timezone", ""))
 	if err != nil {
 		logs.Warn("Set timezone error %v", err)
 	}
-	common.SetCustomDNS(beego.AppConfig.String("dns_server"))
+	common.SetCustomDNS(beego.AppConfig.DefaultString("dns_server", ""))
 	logType := beego.AppConfig.DefaultString("log", "stdout")
 	logLevel = beego.AppConfig.DefaultString("log_level", "trace")
-	logPath := beego.AppConfig.String("log_path")
+	logPath := beego.AppConfig.DefaultString("log_path", "")
 	if logPath == "" || strings.EqualFold(logPath, "on") || strings.EqualFold(logPath, "true") {
 		logPath = common.GetLogPath()
 	}
@@ -145,15 +145,18 @@ func main() {
 		svcConfig.Option["SysvScript"] = install.SysvScript
 	}
 	prg := &nps{}
-	prg.exit = make(chan struct{})
 	s, err := service.New(prg, svcConfig)
 	if err != nil {
 		logs.Error("service function disabled %v", err)
-		run()
-		// run without service
-		wg := sync.WaitGroup{}
-		wg.Add(1)
-		wg.Wait()
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if err := prg.Start(nil); err != nil {
+			log.Fatal(err)
+		}
+		<-ctx.Done()
+		if err := prg.Stop(nil); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
@@ -218,7 +221,9 @@ func main() {
 			//	return
 		}
 	}
-	_ = s.Run()
+	if err := s.Run(); err != nil {
+		log.Fatal(err)
+	}
 }
 
 func normalizeLegacyLongFlags() {
@@ -252,43 +257,26 @@ func normalizeLegacyLongFlags() {
 	os.Args = out
 }
 
-type nps struct {
-	exit chan struct{}
+type nps struct{ web *server.WebServer }
+
+func (p *nps) Start(_ service.Service) error {
+	web, err := run()
+	p.web = web
+	return err
 }
 
-func (p *nps) Start(s service.Service) error {
-	_, _ = s.Status()
-	go func() { _ = p.run() }()
-	return nil
-}
-func (p *nps) Stop(s service.Service) error {
-	_, _ = s.Status()
-	close(p.exit)
-	if service.Interactive() {
-		os.Exit(0)
+func (p *nps) Stop(_ service.Service) error {
+	if p.web != nil {
+		err := p.web.Close()
+		p.web = nil
+		return errors.Join(err, connection.ClosePortMux())
 	}
 	return nil
 }
 
-func (p *nps) run() error {
-	defer func() {
-		if err := recover(); err != nil {
-			const size = 64 << 10
-			buf := make([]byte, size)
-			buf = buf[:runtime.Stack(buf, false)]
-			logs.Warn("nps: panic serving %v: %s", err, buf)
-		}
-	}()
-	run()
-	<-p.exit
-	logs.Warn("stop...")
-	return nil
-}
-
-func run() {
-	routers.Init()
-	task := &file.Tunnel{
-		Mode: "webServer",
+func run() (*server.WebServer, error) {
+	if err := routers.Init(); err != nil {
+		return nil, err
 	}
 	if beego.AppConfig.DefaultBool("secure_mode", false) {
 		bridge.ServerSecureMode = true
@@ -303,7 +291,7 @@ func run() {
 	go common.SyncTime()
 	connection.InitConnectionService()
 	//crypt.InitTls(filepath.Join(common.GetRunPath(), "conf", "server.pem"), filepath.Join(common.GetRunPath(), "conf", "server.key"))
-	cert, ok := common.LoadCert(beego.AppConfig.String("bridge_cert_file"), beego.AppConfig.String("bridge_key_file"))
+	cert, ok := common.LoadCert(beego.AppConfig.DefaultString("bridge_cert_file", ""), beego.AppConfig.DefaultString("bridge_key_file", ""))
 	if !ok {
 		logs.Info("Using randomly generated certificate.")
 	}
@@ -321,5 +309,12 @@ func run() {
 	bridge.ServerTlsEnable = beego.AppConfig.DefaultBool("tls_enable", true) && connection.BridgeTlsPort != 0 && bridgeType == "tcp"
 	bridge.ServerWsEnable = beego.AppConfig.DefaultBool("ws_enable", true) && connection.BridgeWsPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
 	bridge.ServerWssEnable = beego.AppConfig.DefaultBool("wss_enable", true) && connection.BridgeWssPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
-	go server.StartNewServer(task, timeout)
+	if err := connection.StartPortMux(bridge.ServerTcpEnable, bridge.ServerTlsEnable, bridge.ServerWsEnable, bridge.ServerWssEnable); err != nil {
+		return nil, err
+	}
+	web, err := server.StartNPS(timeout)
+	if err != nil {
+		return nil, errors.Join(err, connection.ClosePortMux())
+	}
+	return web, nil
 }

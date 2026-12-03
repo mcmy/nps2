@@ -5,14 +5,16 @@ import (
 	"html"
 	"html/template"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 	"github.com/mcmy/nps2/server/connection"
 )
@@ -21,11 +23,12 @@ type BaseController struct {
 	beego.Controller
 	controllerName string
 	actionName     string
+	isAdmin        bool
 }
 
 func (s *BaseController) Prepare() {
-	s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+	s.Data["web_base_url"] = webbase.URL
+	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	controllerName, actionName := s.GetControllerAndAction()
 	s.controllerName = strings.ToLower(controllerName[0 : len(controllerName)-10])
 	s.actionName = strings.ToLower(actionName)
@@ -35,27 +38,30 @@ func (s *BaseController) Prepare() {
 	// param 2 is timestamp (It's limited to 20 seconds.)
 	md5Key := s.getEscapeString("auth_key")
 	timestamp := s.GetIntNoErr("timestamp")
-	configKey := beego.AppConfig.String("auth_key")
+	configKey := beego.AppConfig.DefaultString("auth_key", "")
 	timeNowUnix := common.TimeNow().Unix()
-	if !isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
+	if isValidAuthKey(configKey, md5Key, timestamp, timeNowUnix) {
+		s.isAdmin = true
+	} else {
 		if s.GetSession("auth") != true {
-			s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
+			s.Redirect(webbase.URL+"/", http.StatusFound)
 			s.StopRun()
 			return
 		}
-	} else {
-		s.SetSession("isAdmin", true)
-		s.Data["isAdmin"] = true
+		s.isAdmin = s.GetSession("isAdmin") == true
+		if !s.isAdmin {
+			clientID, ok := s.GetSession("clientId").(int)
+			if !ok || clientID <= 0 {
+				s.CustomAbort(http.StatusForbidden, "client access required")
+				return
+			}
+			s.Ctx.Input.SetData("client_id", clientID)
+			s.Ctx.Input.SetParam("client_id", strconv.Itoa(clientID))
+			s.Data["username"] = s.GetSession("username")
+			s.CheckUserAuth()
+		}
 	}
-	if s.GetSession("isAdmin") != nil && !s.GetSession("isAdmin").(bool) {
-		s.Ctx.Input.SetData("client_id", s.GetSession("clientId").(int))
-		s.Ctx.Input.SetParam("client_id", strconv.Itoa(s.GetSession("clientId").(int)))
-		s.Data["isAdmin"] = false
-		s.Data["username"] = s.GetSession("username")
-		s.CheckUserAuth()
-	} else {
-		s.Data["isAdmin"] = true
-	}
+	s.Data["isAdmin"] = s.isAdmin
 
 	if s.controllerName == "index" {
 		s.checkClientLinkMutation()
@@ -92,8 +98,8 @@ func isValidAuthKey(configKey, md5Key string, timestamp int, nowUnix int64) bool
 }
 
 func (s *BaseController) display(tpl ...string) {
-	s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+	s.Data["web_base_url"] = webbase.URL
+	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["version"] = server.GetVersion()
 	s.Data["year"] = server.GetCurrentYear()
 	var tplname string
@@ -136,26 +142,26 @@ func (s *BaseController) display(tpl ...string) {
 		s.Data["quic_alpn"] = quicAlpn
 		s.Data["quic_addr"] = quicAddr
 	}
-	if wsPath := beego.AppConfig.String("bridge_path"); wsPath != "" {
+	if wsPath := beego.AppConfig.DefaultString("bridge_path", ""); wsPath != "" {
 		s.Data["ws_path"] = beego.AppConfig.DefaultString("bridge_show_path", wsPath)
 		if beego.AppConfig.DefaultBool("bridge_ws_show", bridge.ServerWsEnable) {
 			s.Data["ws_ip"] = beego.AppConfig.DefaultString("bridge_ws_show_ip", ip)
-			s.Data["ws_p"] = beego.AppConfig.DefaultString("bridge_ws_show_port", beego.AppConfig.String("bridge_ws_port"))
+			s.Data["ws_p"] = beego.AppConfig.DefaultString("bridge_ws_show_port", beego.AppConfig.DefaultString("bridge_ws_port", ""))
 		}
 		if beego.AppConfig.DefaultBool("bridge_wss_show", bridge.ServerWssEnable) {
 			s.Data["wss_ip"] = beego.AppConfig.DefaultString("bridge_wss_show_ip", ip)
-			s.Data["wss_p"] = beego.AppConfig.DefaultString("bridge_wss_show_port", beego.AppConfig.String("bridge_wss_port"))
+			s.Data["wss_p"] = beego.AppConfig.DefaultString("bridge_wss_show_port", beego.AppConfig.DefaultString("bridge_wss_port", ""))
 		}
 	}
-	s.Data["proxyPort"] = beego.AppConfig.String("hostPort")
+	s.Data["proxyPort"] = beego.AppConfig.DefaultString("hostPort", "")
 
 	s.Layout = "public/layout.html"
 	s.TplName = tplname
 }
 
 func (s *BaseController) error() {
-	s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+	s.Data["web_base_url"] = webbase.URL
+	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 	s.Data["version"] = server.GetVersion()
 	s.Data["year"] = server.GetCurrentYear()
 	s.Layout = "public/layout.html"
@@ -284,7 +290,7 @@ func GetBestBridge(ip string) (bridgeType, bridgeAddr, bridgeIp, bridgePort stri
 	if strings.IndexByte(bridgeIp, ':') >= 0 && (!strings.HasPrefix(bridgeIp, "[") || !strings.HasSuffix(bridgeIp, "]")) {
 		bridgeIp = "[" + bridgeIp + "]"
 	}
-	bridgeType = beego.AppConfig.String("bridge_type")
+	bridgeType = beego.AppConfig.DefaultString("bridge_type", "")
 	bridgePort = strconv.Itoa(connection.BridgePort)
 	bridgeAddr = bridgeIp + ":" + bridgePort
 	if bridgeType == "both" {

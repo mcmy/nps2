@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/file"
@@ -190,7 +190,7 @@ func GetDashboardData(force bool) map[string]interface{} {
 	data["minVersion"] = GetMinVersion()
 	data["hostCount"] = common.GetSyncMapLen(&file.GetDb().JsonDb.Hosts)
 	data["clientCount"] = common.GetSyncMapLen(&file.GetDb().JsonDb.Clients)
-	if beego.AppConfig.String("public_vkey") != "" { // remove public vkey
+	if beego.AppConfig.DefaultString("public_vkey", "") != "" { // remove public vkey
 		data["clientCount"] = data["clientCount"].(int) - 1
 	}
 
@@ -258,22 +258,22 @@ func GetDashboardData(force bool) map[string]interface{} {
 	data["secretCount"] = secretN
 	data["p2pCount"] = p2pN
 
-	bridgeType := beego.AppConfig.String("bridge_type")
+	bridgeType := beego.AppConfig.DefaultString("bridge_type", "")
 	if bridgeType == "both" {
 		bridgeType = "tcp"
 	}
 	data["bridgeType"] = bridgeType
-	data["httpProxyPort"] = beego.AppConfig.String("http_proxy_port")
-	data["httpsProxyPort"] = beego.AppConfig.String("https_proxy_port")
-	data["ipLimit"] = beego.AppConfig.String("ip_limit")
-	data["flowStoreInterval"] = beego.AppConfig.String("flow_store_interval")
+	data["httpProxyPort"] = beego.AppConfig.DefaultString("http_proxy_port", "")
+	data["httpsProxyPort"] = beego.AppConfig.DefaultString("https_proxy_port", "")
+	data["ipLimit"] = beego.AppConfig.DefaultString("ip_limit", "")
+	data["flowStoreInterval"] = beego.AppConfig.DefaultString("flow_store_interval", "")
 	data["serverIp"] = common.GetServerIp(connection.P2pIp)
 	data["serverIpv4"] = common.GetOutboundIPv4().String()
 	data["serverIpv6"] = common.GetOutboundIPv6().String()
 	data["p2pIp"] = connection.P2pIp
 	data["p2pPort"] = connection.P2pPort
 	data["p2pAddr"] = common.BuildAddress(common.GetServerIp(connection.P2pIp), strconv.Itoa(connection.P2pPort))
-	data["logLevel"] = beego.AppConfig.String("log_level")
+	data["logLevel"] = beego.AppConfig.DefaultString("log_level", "")
 	data["upTime"] = common.GetRunTime()
 	data["upSecs"] = common.GetRunSecs()
 	data["startTime"] = common.GetStartTime()
@@ -355,7 +355,7 @@ func GetDashboardData(force bool) map[string]interface{} {
 			"alpn":    alpn,
 		}
 	}
-	primaryType := beego.AppConfig.String("bridge_type")
+	primaryType := beego.AppConfig.DefaultString("bridge_type", "")
 	if primaryType == "both" {
 		primaryType = "tcp"
 	}
@@ -429,8 +429,8 @@ func GetDashboardData(force bool) map[string]interface{} {
 				beego.AppConfig.DefaultString("bridge_wss_show_ip", bridgeHost), connection.BridgeWssPort,
 				beego.AppConfig.DefaultString("bridge_show_path", connection.BridgePath), ""),
 		},
-		"http_proxy_port":  beego.AppConfig.String("http_proxy_port"),
-		"https_proxy_port": beego.AppConfig.String("https_proxy_port"),
+		"http_proxy_port":  beego.AppConfig.DefaultString("http_proxy_port", ""),
+		"https_proxy_port": beego.AppConfig.DefaultString("https_proxy_port", ""),
 	}
 
 	// chart

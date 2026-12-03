@@ -15,7 +15,7 @@ func (s *IndexController) applyClientLink(t *file.Tunnel) error {
 		t.LinkProtocol, t.LinkCrypt = "", false
 		return nil
 	}
-	if s.GetSession("isAdmin") != true {
+	if !s.isAdmin {
 		return errors.New("客户端互联仅限管理员配置")
 	}
 	t.TargetClientId = s.GetIntNoErr("target_client_id")
@@ -70,7 +70,7 @@ func (s *BaseController) checkClientLinkMutation() {
 	if !link {
 		return
 	}
-	if s.GetSession("isAdmin") != true {
+	if !s.isAdmin {
 		s.CustomAbort(http.StatusForbidden, "administrator access required")
 	}
 	req := s.Ctx.Request

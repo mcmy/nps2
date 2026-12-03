@@ -4,13 +4,12 @@
 package daemon
 
 import (
+	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
-	"github.com/beego/beego"
-	"github.com/mcmy/nps2/lib/common"
+	"github.com/mcmy/nps2/lib/npsconfig"
 )
 
 func init() {
@@ -19,7 +18,9 @@ func init() {
 	go func() {
 		for {
 			<-s
-			_ = beego.LoadAppConfig("ini", filepath.Join(common.GetRunPath(), "conf", "nps.conf"))
+			if err := npsconfig.Reload(); err != nil {
+				log.Printf("reload NPS configuration: %v", err)
+			}
 		}
 	}()
 }

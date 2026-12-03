@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/bridge"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/conn"
@@ -74,7 +74,7 @@ func InitFromDb() {
 	}
 
 	//Add a public password
-	if vkey := beego.AppConfig.String("public_vkey"); vkey != "" {
+	if vkey := beego.AppConfig.DefaultString("public_vkey", ""); vkey != "" {
 		c := file.NewClient(vkey, true, true)
 		_ = file.GetDb().NewClient(c)
 		RunList.Store(c.Id, nil)
@@ -142,15 +142,79 @@ func DealBridgeTask() {
 	}
 }
 
-// StartNewServer start a new server
-func StartNewServer(cnf *file.Tunnel, bridgeDisconnect int) {
-	Bridge = bridge.NewTunnel(common.GetBoolByStr(beego.AppConfig.String("ip_limit")), &RunList, bridgeDisconnect)
+// StartNPS prepares the NPS management service and returns it to the service manager.
+func StartNPS(bridgeDisconnect int) (*WebServer, error) {
+	web, err := prepareNPS(bridgeDisconnect)
+	if err != nil {
+		return nil, err
+	}
 	go func() {
-		if err := Bridge.StartTunnel(); err != nil {
-			logs.Error("start server bridge error %v", err)
+		if err := web.Serve(); err != nil {
+			logs.Error("web listener failed: %v", err)
 			os.Exit(1)
 		}
 	}()
+	return web, nil
+}
+
+// StartNewServer starts the requested service and runs it until it stops.
+func StartNewServer(cnf *file.Tunnel, bridgeDisconnect int) {
+	if cnf.Mode == "webServer" {
+		web, err := prepareNPS(bridgeDisconnect)
+		if err != nil {
+			logs.Error("%v", err)
+			return
+		}
+		if err := web.Serve(); err != nil {
+			logs.Error("%v", err)
+		}
+		return
+	}
+
+	initBridge(bridgeDisconnect)
+	if err := startBridge(); err != nil {
+		logs.Error("%v", err)
+		return
+	}
+	svr := NewMode(Bridge, cnf)
+	if svr == nil {
+		logs.Error("Incorrect startup mode %s", cnf.Mode)
+		return
+	}
+	if err := svr.Start(); err != nil {
+		logs.Error("%v", err)
+		return
+	}
+	RunList.Store(cnf.Id, svr)
+}
+
+func prepareNPS(bridgeDisconnect int) (*WebServer, error) {
+	initBridge(bridgeDisconnect)
+	web := NewWebServer(Bridge)
+	if err := web.Prepare(); err != nil {
+		return nil, err
+	}
+
+	if err := startBridge(); err != nil {
+		_ = web.Close()
+		return nil, err
+	}
+	InitFromDb()
+	if err := AddTask(&file.Tunnel{Mode: "httpHostServer", Status: true}); err != nil {
+		_ = web.Close()
+		return nil, err
+	}
+	return web, nil
+}
+
+func initBridge(bridgeDisconnect int) {
+	Bridge = bridge.NewTunnel(common.GetBoolByStr(beego.AppConfig.DefaultString("ip_limit", "")), &RunList, bridgeDisconnect)
+}
+
+func startBridge() error {
+	if err := Bridge.StartTunnel(); err != nil {
+		return fmt.Errorf("start server bridge: %w", err)
+	}
 	if p, err := beego.AppConfig.Int("p2p_port"); err == nil {
 		for i := 0; i < 3; i++ {
 			port := p + i
@@ -165,15 +229,7 @@ func StartNewServer(cnf *file.Tunnel, bridgeDisconnect int) {
 	go DealBridgeTask()
 	go dealClientFlow()
 	InitDashboardData()
-	if svr := NewMode(Bridge, cnf); svr != nil {
-		if err := svr.Start(); err != nil {
-			logs.Error("%v", err)
-		}
-		RunList.Store(cnf.Id, svr)
-		//RunList[cnf.Id] = svr
-	} else {
-		logs.Error("Incorrect startup mode %s", cnf.Mode)
-	}
+	return nil
 }
 
 func dealClientFlow() {
@@ -234,13 +290,6 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 			service = proxy.NewClientLinkServer(Bridge, c)
 		}
 	case "webServer":
-		InitFromDb()
-		t := &file.Tunnel{
-			Port:   0,
-			Mode:   "httpHostServer",
-			Status: true,
-		}
-		_ = AddTask(t)
 		service = NewWebServer(Bridge)
 	case "httpHostServer":
 		httpPort := connection.HttpPort
@@ -249,7 +298,7 @@ func NewMode(Bridge *bridge.Bridge, c *file.Tunnel) proxy.Service {
 		//useCache, _ := beego.AppConfig.Bool("http_cache")
 		//cacheLen, _ := beego.AppConfig.Int("http_cache_length")
 		addOrigin, _ := beego.AppConfig.Bool("http_add_origin_header")
-		httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+		httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 		service = httpproxy.NewHttpProxy(Bridge, c, httpPort, httpsPort, http3Port, httpOnlyPass, addOrigin, allowLocalProxy, HttpProxyCache)
 	}
 	return service

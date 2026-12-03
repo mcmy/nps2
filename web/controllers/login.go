@@ -4,16 +4,19 @@ import (
 	"html/template"
 	"math/rand"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
-	"github.com/beego/beego/cache"
-	"github.com/beego/beego/utils/captcha"
+	"github.com/beego/beego/v2/client/cache"
+	beego "github.com/beego/beego/v2/server/web"
+	"github.com/beego/beego/v2/server/web/captcha"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/logs"
+	"github.com/mcmy/nps2/lib/webbase"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -67,7 +70,7 @@ func InitLogin() {
 
 	// use beego cache system store the captcha data
 	store := cache.NewMemoryCache()
-	cpt = captcha.NewWithFilter(beego.AppConfig.String("web_base_url")+"/captcha/", store)
+	cpt = captcha.NewWithFilter(webbase.Route+"/captcha/", store)
 	cpt.ChallengeNums = 4
 	cpt.StdWidth = 100
 	cpt.StdHeight = 50
@@ -86,27 +89,8 @@ func startLoginRecordCleaner() {
 }
 
 func (s *LoginController) Index() {
-	// Try login implicitly, will succeed if it's configured as no-auth(empty username&password).
-	webBaseUrl := beego.AppConfig.String("web_base_url")
-	if s.doLogin("", "", "", false) {
-		s.Redirect(webBaseUrl+"/index/index", 302)
-		return
-	}
-	nonce := crypt.GetRandomString(16)
-	s.SetSession("login_nonce", nonce)
-	s.Data["login_nonce"] = nonce
-	s.Data["pow_bits"] = powBits
-	s.Data["totp_len"] = crypt.TotpLen
-	s.Data["pow_enable"] = forcePow
-	s.Data["public_key"], _ = crypt.GetRSAPublicKeyPEM()
-	s.Data["login_delay"] = BanTime * 1000
-	s.Data["web_base_url"] = webBaseUrl
-	s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
-	s.Data["version"] = server.GetVersion()
-	s.Data["year"] = server.GetCurrentYear()
-	s.Data["register_allow"], _ = beego.AppConfig.Bool("allow_user_register")
-	s.Data["captcha_open"], _ = beego.AppConfig.Bool("open_captcha")
-	s.TplName = "login/index.html"
+	loginWithoutCredentials(&s.Controller)
+	s.Redirect(webbase.URL+"/", http.StatusFound)
 }
 
 func (s *LoginController) Verify() {
@@ -122,7 +106,7 @@ func (s *LoginController) Verify() {
 	username := s.GetString("username")
 	ip, _, _ := net.SplitHostPort(s.Ctx.Request.RemoteAddr)
 
-	httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+	httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 	if (beego.AppConfig.DefaultBool("allow_x_real_ip", false) && common.IsTrustedProxy(beego.AppConfig.DefaultString("trusted_proxy_ips", "127.0.0.1"), ip)) ||
 		(httpOnlyPass != "" && s.Ctx.Request.Header.Get("X-NPS-Http-Only") == httpOnlyPass) {
 		if realIP := s.Ctx.Request.Header.Get("X-Real-IP"); realIP != "" {
@@ -211,7 +195,7 @@ func (s *LoginController) Verify() {
 	}
 
 	time.Sleep(time.Millisecond * time.Duration(rand.Intn(20)))
-	if s.doLogin(username, pl.Password, totpCode, true) {
+	if doLogin(&s.Controller, username, pl.Password, totpCode, true) {
 		logs.Info("Login success for user %s from %s", username, ip)
 		s.DelSession("login_nonce")
 		s.Data["json"] = map[string]interface{}{"status": 1, "msg": "login success"}
@@ -223,11 +207,17 @@ func (s *LoginController) Verify() {
 	s.ServeJSON()
 }
 
-func (s *LoginController) doLogin(username, password, totp string, explicit bool) bool {
+func loginWithoutCredentials(c *beego.Controller) {
+	if c.GetSession("auth") != true && adminAuth("", "", "") {
+		doLogin(c, "", "", "", false)
+	}
+}
+
+func doLogin(s *beego.Controller, username, password, totp string, explicit bool) bool {
 	CleanBanRecord(false)
 
 	ip, _, _ := net.SplitHostPort(s.Ctx.Request.RemoteAddr)
-	httpOnlyPass := beego.AppConfig.String("x_nps_http_only")
+	httpOnlyPass := beego.AppConfig.DefaultString("x_nps_http_only", "")
 	if (beego.AppConfig.DefaultBool("allow_x_real_ip", false) && common.IsTrustedProxy(beego.AppConfig.DefaultString("trusted_proxy_ips", "127.0.0.1"), ip)) ||
 		(httpOnlyPass != "" && s.Ctx.Request.Header.Get("X-NPS-Http-Only") == httpOnlyPass) {
 		if realIP := s.Ctx.Request.Header.Get("X-Real-IP"); realIP != "" {
@@ -245,7 +235,9 @@ func (s *LoginController) doLogin(username, password, totp string, explicit bool
 		s.DelSession("clientId")
 		s.DelSession("username")
 		auth = true
-		server.Bridge.Register.Store(common.GetIpByAddr(s.Ctx.Input.IP()), time.Now().Add(time.Hour*time.Duration(2)))
+		if server.Bridge != nil {
+			server.Bridge.Register.Store(common.GetIpByAddr(s.Ctx.Input.IP()), time.Now().Add(2*time.Hour))
+		}
 	}
 
 	b, err := beego.AppConfig.Bool("allow_user_login")
@@ -354,8 +346,8 @@ func (s *LoginController) Register() {
 		s.SetSession("login_nonce", nonce)
 		s.Data["login_nonce"] = nonce
 		s.Data["public_key"], _ = crypt.GetRSAPublicKeyPEM()
-		s.Data["web_base_url"] = beego.AppConfig.String("web_base_url")
-		s.Data["head_custom_code"] = template.HTML(beego.AppConfig.String("head_custom_code"))
+		s.Data["web_base_url"] = webbase.URL
+		s.Data["head_custom_code"] = template.HTML(beego.AppConfig.DefaultString("head_custom_code", ""))
 		s.Data["version"] = server.GetVersion()
 		s.Data["year"] = server.GetCurrentYear()
 		s.Data["captcha_open"], _ = beego.AppConfig.Bool("open_captcha")
@@ -369,7 +361,7 @@ func (s *LoginController) Register() {
 		nonce := crypt.GetRandomString(16)
 		stored := s.GetSession("login_nonce")
 		s.SetSession("login_nonce", nonce)
-		if s.GetString("username") == "" || s.GetString("password") == "" || s.GetString("username") == beego.AppConfig.String("web_username") {
+		if s.GetString("username") == "" || s.GetString("password") == "" || s.GetString("username") == beego.AppConfig.DefaultString("web_username", "") {
 			s.Data["json"] = map[string]interface{}{"status": 0, "msg": "please check your input", "nonce": nonce}
 			s.ServeJSON()
 			return
@@ -422,8 +414,12 @@ func (s *LoginController) Register() {
 }
 
 func (s *LoginController) Out() {
-	s.SetSession("auth", false)
-	s.Redirect(beego.AppConfig.String("web_base_url")+"/login/index", 302)
+	if err := websession.Destroy(&s.Controller); err != nil {
+		logs.Warn("Unable to end web session: %v", err)
+		s.CustomAbort(http.StatusInternalServerError, "unable to end session")
+		return
+	}
+	s.Redirect(webbase.URL+"/", http.StatusFound)
 }
 
 // GetLoginBanList 获取当前所有封禁记录
@@ -510,13 +506,13 @@ func CleanBanRecord(force bool) {
 
 func adminAuth(username, password, totp string) bool {
 	//logs.Error("login %s %s", username, password)
-	expectedUser := beego.AppConfig.String("web_username")
+	expectedUser := beego.AppConfig.DefaultString("web_username", "")
 	if username != expectedUser {
 		//logs.Error("username is wrong")
 		return false
 	}
-	totpSecret := beego.AppConfig.String("totp_secret")
-	expectedPass := beego.AppConfig.String("web_password")
+	totpSecret := beego.AppConfig.DefaultString("totp_secret", "")
+	expectedPass := beego.AppConfig.DefaultString("web_password", "")
 	if totpSecret != "" {
 		ok := false
 		if totp != "" {

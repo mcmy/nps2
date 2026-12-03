@@ -1,19 +1,46 @@
 package connection
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"net"
-	"os"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/mux"
 	"github.com/mcmy/nps2/lib/pmux"
 )
 
-var pMux *pmux.PortMux
+type muxRoute int
+
+const (
+	bridgeTCPRoute muxRoute = iota
+	bridgeTLSRoute
+	bridgeWSRoute
+	bridgeWSSRoute
+	httpRoute
+	httpsRoute
+	webRoute
+	routeCount
+)
+
+type muxBinding struct {
+	ip  string
+	mux *pmux.PortMux
+}
+
+var sharedListeners struct {
+	sync.Mutex
+	muxes  []*pmux.PortMux
+	routes [routeCount]muxBinding
+	port   int
+	closed bool
+}
 var BridgeIp string
 var BridgeHost string
 var BridgeTcpIp string
@@ -63,8 +90,8 @@ func InitConnectionService() {
 	BridgeWsPort = beego.AppConfig.DefaultInt("bridge_ws_port", 0)
 	BridgeWssPort = beego.AppConfig.DefaultInt("bridge_wss_port", 0)
 	BridgePath = beego.AppConfig.DefaultString("bridge_path", "/ws")
-	BridgeTrustedIps = beego.AppConfig.String("bridge_trusted_ips")
-	BridgeRealIpHeader = beego.AppConfig.String("bridge_real_ip_header")
+	BridgeTrustedIps = beego.AppConfig.DefaultString("bridge_trusted_ips", "")
+	BridgeRealIpHeader = beego.AppConfig.DefaultString("bridge_real_ip_header", "")
 	HttpIp = beego.AppConfig.DefaultString("http_proxy_ip", "0.0.0.0")
 	HttpPort = beego.AppConfig.DefaultInt("http_proxy_port", 0)
 	HttpsPort = beego.AppConfig.DefaultInt("https_proxy_port", 0)
@@ -80,14 +107,133 @@ func InitConnectionService() {
 	QuicMaxStreams = beego.AppConfig.DefaultInt64("quic_max_incoming_streams", 100000)
 	MuxPingIntervalSec = beego.AppConfig.DefaultInt("mux_ping_interval", 5)
 	mux.PingInterval = time.Duration(MuxPingIntervalSec) * time.Second
+}
 
-	if BridgePort != 0 && (HttpPort == BridgePort || HttpsPort == BridgePort || WebPort == BridgePort || BridgeTlsPort == BridgePort) {
-		if BridgePort <= 0 || BridgePort > 65535 {
-			logs.Error("Invalid bridge port %d", BridgePort)
-			os.Exit(0)
-		}
-		pMux = pmux.NewPortMux(BridgePort, beego.AppConfig.String("web_host"), beego.AppConfig.String("bridge_host"))
+// StartPortMux registers all enabled routes before accepting connections.
+func StartPortMux(tcp, tls, ws, wss bool) error {
+	sharedListeners.Lock()
+	defer sharedListeners.Unlock()
+	if len(sharedListeners.muxes) > 0 && !sharedListeners.closed {
+		return fmt.Errorf("shared listeners are already started on port %d", sharedListeners.port)
 	}
+
+	port := BridgePort
+	routes := [routeCount]struct {
+		enabled bool
+		port    int
+		ip      string
+		name    string
+		get     func(*pmux.PortMux) net.Listener
+	}{
+		bridgeTCPRoute: {tcp, BridgeTcpPort, BridgeTcpIp, "TCP bridge", (*pmux.PortMux).GetClientListener},
+		bridgeTLSRoute: {tls, BridgeTlsPort, BridgeTlsIp, "TLS bridge", (*pmux.PortMux).GetClientTlsListener},
+		bridgeWSRoute:  {ws, BridgeWsPort, BridgeWsIp, "WS bridge", (*pmux.PortMux).GetClientWsListener},
+		bridgeWSSRoute: {wss, BridgeWssPort, BridgeWssIp, "WSS bridge", (*pmux.PortMux).GetClientWssListener},
+		httpRoute:      {true, HttpPort, HttpIp, "HTTP proxy", (*pmux.PortMux).GetHttpListener},
+		httpsRoute:     {true, HttpsPort, HttpIp, "HTTPS proxy", (*pmux.PortMux).GetHttpsListener},
+		webRoute:       {true, WebPort, WebIp, "Web management", (*pmux.PortMux).GetManagerListener},
+	}
+	groups := make(map[string][]muxRoute)
+	for id, route := range routes {
+		if route.enabled && port != 0 && route.port == port {
+			ip, valid := effectiveListenIP(route.ip)
+			if !valid {
+				return fmt.Errorf("invalid TCP listen IP %q for %s on port %d (expected an IP literal without a zone)", route.ip, route.name, port)
+			}
+			groups[ip] = append(groups[ip], muxRoute(id))
+		}
+	}
+	ips := slices.Sorted(maps.Keys(groups))
+	if len(groups) > 1 && len(groups[wildcardListenIP]) > 0 {
+		return fmt.Errorf("overlapping wildcard and specific TCP listen IPs on port %d: %s", port, strings.Join(ips, ", "))
+	}
+	managerHTTPS := beego.AppConfig.DefaultBool("web_open_ssl", false)
+	for _, ip := range ips {
+		if err := validateSharedRoutes(groups[ip], managerHTTPS); err != nil {
+			addr := net.TCPAddr{IP: net.ParseIP(ip), Port: port}
+			return fmt.Errorf("invalid shared listener configuration on %s: %w", addr.String(), err)
+		}
+	}
+
+	var muxes []*pmux.PortMux
+	var bindings [routeCount]muxBinding
+	managerHost := beego.AppConfig.DefaultString("web_host", "")
+	for _, ip := range ips {
+		group := groups[ip]
+		if len(group) < 2 {
+			continue
+		}
+		addr := net.TCPAddr{IP: net.ParseIP(ip), Port: port}
+		p, err := pmux.ListenTCP(addr, managerHost, BridgeHost, func(p *pmux.PortMux) {
+			for _, id := range group {
+				routes[id].get(p)
+			}
+		})
+		if err != nil {
+			return errors.Join(fmt.Errorf("start shared listener on %s: %w", addr.String(), err), closeMuxes(muxes))
+		}
+		muxes = append(muxes, p)
+		for _, id := range group {
+			bindings[id] = muxBinding{ip: ip, mux: p}
+		}
+	}
+	sharedListeners.muxes = muxes
+	sharedListeners.routes = bindings
+	sharedListeners.port = port
+	sharedListeners.closed = false
+	return nil
+}
+
+const wildcardListenIP = "0.0.0.0"
+
+func effectiveListenIP(ip string) (string, bool) {
+	if ip == "" {
+		return wildcardListenIP, true
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return "", false
+	}
+	// Both unspecified IP literals request a wildcard socket with "tcp".
+	if parsed.IsUnspecified() {
+		return wildcardListenIP, true
+	}
+	return parsed.String(), true
+}
+
+// ClosePortMux closes all shared sockets and releases connections awaiting dispatch.
+func ClosePortMux() error {
+	sharedListeners.Lock()
+	defer sharedListeners.Unlock()
+	if sharedListeners.closed {
+		return nil
+	}
+	// Keep closed bindings so a late getter cannot reopen a shared socket.
+	sharedListeners.closed = true
+	return closeMuxes(sharedListeners.muxes)
+}
+
+func closeMuxes(muxes []*pmux.PortMux) error {
+	var closeErr error
+	for _, p := range muxes {
+		if err := p.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = errors.Join(closeErr, err)
+		}
+	}
+	return closeErr
+}
+
+func getPortMux(route muxRoute, ip string, port int) *pmux.PortMux {
+	sharedListeners.Lock()
+	defer sharedListeners.Unlock()
+	binding := sharedListeners.routes[route]
+	if binding.mux == nil || port != sharedListeners.port {
+		return nil
+	}
+	if effective, valid := effectiveListenIP(ip); valid && effective == binding.ip {
+		return binding.mux
+	}
+	return nil
 }
 
 func GetBridgeTcpListener() (net.Listener, error) {
@@ -95,7 +241,7 @@ func GetBridgeTcpListener() (net.Listener, error) {
 	if BridgeTcpPort <= 0 || BridgeTcpPort > 65535 {
 		return nil, fmt.Errorf("invalid tcp bridge port %d", BridgeTcpPort)
 	}
-	if pMux != nil && BridgeTcpPort == BridgePort {
+	if pMux := getPortMux(bridgeTCPRoute, BridgeTcpIp, BridgeTcpPort); pMux != nil {
 		return pMux.GetClientListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeTcpIp), Port: BridgeTcpPort})
@@ -106,7 +252,7 @@ func GetBridgeTlsListener() (net.Listener, error) {
 	if BridgeTlsPort <= 0 || BridgeTlsPort > 65535 {
 		return nil, fmt.Errorf("invalid tls bridge port %d", BridgeTlsPort)
 	}
-	if pMux != nil && BridgeTlsPort == BridgePort {
+	if pMux := getPortMux(bridgeTLSRoute, BridgeTlsIp, BridgeTlsPort); pMux != nil {
 		return pMux.GetClientTlsListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeTlsIp), Port: BridgeTlsPort})
@@ -117,7 +263,7 @@ func GetBridgeWsListener() (net.Listener, error) {
 	if BridgeWsPort <= 0 || BridgeWsPort > 65535 {
 		return nil, fmt.Errorf("invalid ws bridge port %d", BridgeWsPort)
 	}
-	if pMux != nil && BridgeWsPort == BridgePort {
+	if pMux := getPortMux(bridgeWSRoute, BridgeWsIp, BridgeWsPort); pMux != nil {
 		return pMux.GetClientWsListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeWsIp), Port: BridgeWsPort})
@@ -128,14 +274,14 @@ func GetBridgeWssListener() (net.Listener, error) {
 	if BridgeWssPort <= 0 || BridgeWssPort > 65535 {
 		return nil, fmt.Errorf("invalid wss bridge port %d", BridgeWssPort)
 	}
-	if pMux != nil && BridgeWssPort == BridgePort {
+	if pMux := getPortMux(bridgeWSSRoute, BridgeWssIp, BridgeWssPort); pMux != nil {
 		return pMux.GetClientWssListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeWssIp), Port: BridgeWssPort})
 }
 
 func GetHttpListener() (net.Listener, error) {
-	if pMux != nil && HttpPort == BridgePort {
+	if pMux := getPortMux(httpRoute, HttpIp, HttpPort); pMux != nil {
 		logs.Info("start http listener, port is %d", BridgePort)
 		return pMux.GetHttpListener(), nil
 	}
@@ -144,7 +290,7 @@ func GetHttpListener() (net.Listener, error) {
 }
 
 func GetHttpsListener() (net.Listener, error) {
-	if pMux != nil && HttpsPort == BridgePort {
+	if pMux := getPortMux(httpsRoute, HttpIp, HttpsPort); pMux != nil {
 		logs.Info("start https listener, port is %d", BridgePort)
 		return pMux.GetHttpsListener(), nil
 	}
@@ -153,7 +299,7 @@ func GetHttpsListener() (net.Listener, error) {
 }
 
 func GetWebManagerListener() (net.Listener, error) {
-	if pMux != nil && WebPort == BridgePort {
+	if pMux := getPortMux(webRoute, WebIp, WebPort); pMux != nil {
 		logs.Info("Web management start, access port is %d", BridgePort)
 		return pMux.GetManagerListener(), nil
 	}
@@ -163,8 +309,7 @@ func GetWebManagerListener() (net.Listener, error) {
 
 func getTcpListener(ip string, port int) (net.Listener, error) {
 	if port <= 0 || port > 65535 {
-		logs.Error("invalid tcp port %d", port)
-		os.Exit(0)
+		return nil, fmt.Errorf("invalid tcp port %d", port)
 	}
 	if ip == "" {
 		ip = "0.0.0.0"

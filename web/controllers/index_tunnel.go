@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/server"
@@ -17,7 +17,7 @@ func (s *IndexController) GetTunnel() {
 	start, length := s.GetAjaxParams()
 	taskType := s.getEscapeString("type")
 	clientId := s.GetIntNoErr("client_id")
-	isAdmin := s.GetSession("isAdmin") == true
+	isAdmin := s.isAdmin
 	if !isAdmin {
 		clientId = s.GetSession("clientId").(int)
 	}
@@ -35,7 +35,7 @@ func (s *IndexController) Add() {
 	}
 
 	clientId := s.GetIntNoErr("client_id")
-	isAdmin := s.GetSession("isAdmin").(bool)
+	isAdmin := s.isAdmin
 	allowLocal := beego.AppConfig.DefaultBool("allow_user_local", beego.AppConfig.DefaultBool("allow_local_proxy", false)) || isAdmin
 	mode := s.getEscapeString("type")
 	portSpec := strings.TrimSpace(s.getEscapeString("port"))
@@ -216,7 +216,7 @@ func (s *IndexController) Edit() {
 		t.Client = client
 	}
 
-	isAdmin := s.GetSession("isAdmin").(bool)
+	isAdmin := s.isAdmin
 	allowLocal := beego.AppConfig.DefaultBool("allow_user_local", beego.AppConfig.DefaultBool("allow_local_proxy", false)) || isAdmin
 
 	targetStr := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s.getEscapeString("target"), "\r\n", "\n")))

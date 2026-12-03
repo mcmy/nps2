@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/load"
@@ -40,7 +40,7 @@ func StartSystemInfo() {
 }
 
 func InitAllowPort() {
-	p := beego.AppConfig.String("allow_ports")
+	p := beego.AppConfig.DefaultString("allow_ports", "")
 	ports = common.GetPorts(p)
 	buildAllowPortSet()
 }

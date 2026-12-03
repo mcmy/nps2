@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/caddyserver/certmagic"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/file"
@@ -78,7 +78,7 @@ func (s *HttpProxy) Start() error {
 
 	certmagic.Default.Logger = logs.ZapLogger
 	certmagic.DefaultACME.Agreed = true
-	certmagic.DefaultACME.Email = beego.AppConfig.String("ssl_email")
+	certmagic.DefaultACME.Email = beego.AppConfig.DefaultString("ssl_email", "")
 	switch strings.ToLower(beego.AppConfig.DefaultString("ssl_ca", "LetsEncrypt")) {
 	case "letsencrypt", "le", "prod", "production":
 		certmagic.DefaultACME.CA = certmagic.LetsEncryptProductionCA
@@ -96,7 +96,7 @@ func (s *HttpProxy) Start() error {
 	if certmagic.DefaultACME.CA == certmagic.ZeroSSLProductionCA {
 		s.Magic.Issuers = []certmagic.Issuer{
 			&certmagic.ZeroSSLIssuer{
-				APIKey: beego.AppConfig.String("ssl_zerossl_api"),
+				APIKey: beego.AppConfig.DefaultString("ssl_zerossl_api", ""),
 			},
 		}
 	}

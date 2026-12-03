@@ -4,6 +4,8 @@ import JSEncrypt from 'jsencrypt';
 const tokenKey = 'nps-access-token';
 
 export function baseFromLocation() {
+  const configuredBase = document.querySelector<HTMLMetaElement>('meta[name="nps-base-url"]')?.content;
+  if (configuredBase !== undefined && configuredBase !== '__NPS_BASE__') return configuredBase;
   const path = window.location.pathname.replace(/\/$/, '');
   return path.endsWith('/index.html') ? path.slice(0, -11) : path;
 }

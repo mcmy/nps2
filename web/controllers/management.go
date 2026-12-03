@@ -2,15 +2,17 @@ package controllers
 
 import (
 	"bytes"
+	"html"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/beego/beego"
+	beego "github.com/beego/beego/v2/server/web"
 	"github.com/mcmy/nps2/lib/common"
 	"github.com/mcmy/nps2/lib/crypt"
 	"github.com/mcmy/nps2/lib/file"
+	"github.com/mcmy/nps2/lib/webbase"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -27,26 +29,26 @@ func (s *ManagementController) Index() {
 		s.CustomAbort(http.StatusNotFound, "management UI is not installed")
 		return
 	}
-	base := strings.TrimRight(beego.AppConfig.String("web_base_url"), "/")
+	base := html.EscapeString(webbase.URL)
 	cacheVersion := server.GetVersion()
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.css`), []byte(`/static/app/assets/app.css?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/app.js`), []byte(`/static/app/assets/app.js?v=`+cacheVersion))
 	body = bytes.ReplaceAll(body, []byte(`/static/app/assets/client.js`), []byte(`/static/app/assets/client.js?v=`+cacheVersion))
-	body = bytes.ReplaceAll(body, []byte("__NPS_BASE__"), []byte(base))
-	if base != "" {
-		body = bytes.ReplaceAll(body, []byte(`"/static/app/`), []byte(`"`+base+`/static/app/`))
-	}
+	// Apply both prefix substitutions in one pass so inserted URLs stay intact.
+	prefixes := strings.NewReplacer("__NPS_BASE__", base, `"/static/app/`, `"`+base+`/static/app/`)
 	s.Ctx.Output.ContentType("text/html")
-	s.Ctx.Output.Body(body)
+	s.Ctx.Output.Body([]byte(prefixes.Replace(string(body))))
 }
 
 // Meta exposes only the existing login protocol state needed by the new UI.
 // Authentication itself is still handled by LoginController.Verify.
 func (s *ManagementController) Meta() {
+	loginWithoutCredentials(&s.Controller)
+
 	nonce := crypt.GetRandomString(16)
 	s.SetSession("login_nonce", nonce)
 	publicKey, _ := crypt.GetRSAPublicKeyPEM()
-	base := strings.TrimRight(beego.AppConfig.String("web_base_url"), "/")
+	base := webbase.URL
 	basePath := func(path string) string { return base + path }
 	// Publish the legacy controller surface in the action catalog consumed by
 	// the migrated UI. The handlers remain responsible for the existing
@@ -81,7 +83,9 @@ func (s *ManagementController) Meta() {
 	// These endpoints belong to the legacy administrator surface. Keep them
 	// out of the catalog for regular users so the UI cannot expose controls
 	// they are not allowed to execute.
-	if isAdmin, ok := s.GetSession("isAdmin").(bool); ok && isAdmin {
+	authenticated := s.GetSession("auth") == true
+	isAdmin := authenticated && s.GetSession("isAdmin") == true
+	if isAdmin {
 		actions = append(actions,
 			map[string]interface{}{"resource": "settings_global", "action": "read", "method": "GET", "path": basePath("/management/global")},
 			map[string]interface{}{"resource": "settings_global", "action": "update", "method": "POST", "path": basePath("/management/global")},
@@ -94,8 +98,8 @@ func (s *ManagementController) Meta() {
 	meta := map[string]interface{}{
 		"app": map[string]interface{}{"name": "NPS", "version": server.GetVersion()},
 		"session": map[string]interface{}{
-			"authenticated": s.GetSession("auth") == true,
-			"is_admin":      s.GetSession("isAdmin") == true,
+			"authenticated": authenticated,
+			"is_admin":      isAdmin,
 			"username":      s.GetSession("username"),
 		},
 		"public_key":  publicKey,
@@ -138,25 +142,28 @@ func (s *ManagementController) Meta() {
 // Global returns the small, administrator-editable portion of the legacy
 // global configuration in the shape consumed by the migrated UI.
 func (s *ManagementController) Global() {
-	if s.GetSession("isAdmin") != true {
+	if s.GetSession("auth") != true || s.GetSession("isAdmin") != true {
 		s.CustomAbort(http.StatusForbidden, "administrator access required")
 		return
 	}
-	if s.Ctx.Request.Method == http.MethodGet {
+	switch s.Ctx.Request.Method {
+	case http.MethodGet:
 		global := file.GetDb().GetGlobal()
 		rules := ""
 		if global != nil {
 			rules = global.BlackIpList.Text("\n")
 		}
 		s.Data["json"] = map[string]interface{}{"item": map[string]interface{}{"entry_acl_mode": 0, "entry_acl_rules": rules}}
-		s.ServeJSON()
+	case http.MethodPost:
+		if err := file.GetDb().SaveGlobal(s.GetString("entry_acl_rules")); err != nil {
+			s.Data["json"] = map[string]interface{}{"status": 0, "msg": err.Error()}
+		} else {
+			s.Data["json"] = map[string]interface{}{"status": 1, "msg": "save success"}
+		}
+	default:
+		s.Ctx.Output.Header("Allow", "GET, POST")
+		s.Ctx.ResponseWriter.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if err := file.GetDb().SaveGlobal(s.GetString("entry_acl_rules")); err != nil {
-		s.Data["json"] = map[string]interface{}{"status": 0, "msg": err.Error()}
-		s.ServeJSON()
-		return
-	}
-	s.Data["json"] = map[string]interface{}{"status": 1, "msg": "save success"}
 	s.ServeJSON()
 }
