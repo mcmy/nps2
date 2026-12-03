@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
@@ -37,7 +36,7 @@ type listeners struct {
 
 type PortMux struct {
 	net.Listener
-	port                    int
+	addr                    net.TCPAddr
 	managerHost, clientHost string
 	mu                      sync.Mutex
 	listeners               listeners
@@ -56,7 +55,12 @@ func NewPortMux(port int, managerHost, clientHost string) *PortMux {
 
 // Listen sets up the routes before accepting connections on the shared port.
 func Listen(port int, managerHost, clientHost string, configure func(*PortMux)) (*PortMux, error) {
-	p := &PortMux{port: port, managerHost: managerHost, clientHost: clientHost}
+	return ListenTCP(net.TCPAddr{IP: net.IPv4zero, Port: port}, managerHost, clientHost, configure)
+}
+
+// ListenTCP sets up the routes and binds the shared socket to addr.
+func ListenTCP(addr net.TCPAddr, managerHost, clientHost string, configure func(*PortMux)) (*PortMux, error) {
+	p := &PortMux{addr: addr, managerHost: managerHost, clientHost: clientHost}
 	if configure != nil {
 		configure(p)
 	}
@@ -76,7 +80,7 @@ func (p *PortMux) Start() error {
 	if p.Listener != nil {
 		return errors.New("shared listener already started")
 	}
-	sock, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(p.port)))
+	sock, err := net.ListenTCP("tcp", &p.addr)
 	if err != nil {
 		return err
 	}

@@ -170,22 +170,16 @@ func TestGetBridgeTlsWsWssListenersValid(t *testing.T) {
 
 func TestSharedPortLateListenerAndRestart(t *testing.T) {
 	port := getAvailablePort(t)
-	config := writeTestConfig(t, fmt.Sprintf("bridge_port=%d\nbridge_tcp_port=%d\nweb_port=%d\nweb_host=manager.example\n", port, port, port))
+	config := writeTestConfig(t, fmt.Sprintf("bridge_port=%d\nbridge_tcp_port=%d\nweb_port=%d\nweb_ip=::\nweb_host=manager.example\n", port, port, port))
 	if err := beego.LoadAppConfig("ini", config); err != nil {
 		t.Fatal(err)
 	}
 	InitConnectionService()
+	BridgeTcpIp = ""
 	if err := StartPortMux(true, false, false, false); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = ClosePortMux()
-		sharedListener.Lock()
-		sharedListener.mux = nil
-		sharedListener.port = 0
-		sharedListener.closed = false
-		sharedListener.Unlock()
-	})
+	t.Cleanup(resetSharedListeners)
 	if err := StartPortMux(true, false, false, false); err == nil {
 		t.Fatal("started a second port mux")
 	}
@@ -250,4 +244,14 @@ func TestSharedPortLateListenerAndRestart(t *testing.T) {
 		t.Fatalf("restart shared listener: %v", err)
 	}
 	firstRequest()
+}
+
+func resetSharedListeners() {
+	_ = ClosePortMux()
+	sharedListeners.Lock()
+	sharedListeners.muxes = nil
+	sharedListeners.routes = [routeCount]muxBinding{}
+	sharedListeners.port = 0
+	sharedListeners.closed = false
+	sharedListeners.Unlock()
 }
