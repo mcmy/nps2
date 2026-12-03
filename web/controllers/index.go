@@ -23,7 +23,7 @@ func (s *IndexController) Index() {
 func (s *IndexController) Stats() {
 	data := make(map[string]interface{})
 	data["code"] = 0
-	if isAdmin, ok := s.GetSession("isAdmin").(bool); ok && isAdmin {
+	if s.isAdmin {
 		data["code"] = 1
 		data["data"] = server.GetDashboardData(false)
 	}

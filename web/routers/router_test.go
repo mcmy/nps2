@@ -2,18 +2,30 @@ package routers
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	beego "github.com/beego/beego/v2/server/web"
 	"github.com/beego/beego/v2/server/web/session"
 	"github.com/mcmy/nps2/lib/common"
+	"github.com/mcmy/nps2/lib/crypt"
+	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/webbase"
+	"github.com/mcmy/nps2/lib/websession"
 )
 
 type managementMeta struct {
@@ -70,7 +82,18 @@ func managementRouter(t *testing.T, base, provider string) (http.Handler, *sessi
 		EnableSetCookie: true,
 		Gclifetime:      3600,
 	}
-	manager, err := session.NewManager(provider, managerConfig)
+	name := provider
+	if provider == "file" {
+		var err error
+		name, err = websession.FileProviderName()
+		if err != nil {
+			t.Fatal(err)
+		}
+		managerConfig.ProviderConfig = t.TempDir()
+		managerConfig.EnableSidInHTTPHeader = true
+		managerConfig.SessionNameInHTTPHeader = "Management-Session"
+	}
+	manager, err := session.NewManager(name, managerConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +104,9 @@ func managementRouter(t *testing.T, base, provider string) (http.Handler, *sessi
 	beego.SetStaticPath(webbase.Route+"/static", filepath.Join(common.GetRunPath(), "web", "static"))
 	beego.BeeApp.Handlers.Init()
 	var handler http.Handler = beego.BeeApp.Handlers
+	if provider == "file" {
+		handler = websession.ProtectFileRequests(handler, managerConfig)
+	}
 	return handler, manager
 }
 
@@ -170,6 +196,123 @@ func TestManagementRoutes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestManagementLogout(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "conf"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := common.ConfPath
+	common.ConfPath = root
+	t.Cleanup(func() { common.ConfPath = oldPath })
+	db := file.GetDb()
+	oldDB := db.JsonDb
+	db.JsonDb = file.NewJsonDb(root)
+	t.Cleanup(func() { db.JsonDb = oldDB })
+	client := file.NewClient("test-key", true, false)
+	client.Id, client.WebUserName, client.WebPassword = 1, "tenant", "tenant-password"
+	db.JsonDb.Clients.Store(client.Id, client)
+
+	crypt.InitTls(tls.Certificate{})
+	setConfig(t, "web_username", "admin")
+	setConfig(t, "web_password", "password")
+	setConfig(t, "allow_user_login", "true")
+	setConfig(t, "open_captcha", "false")
+	setConfig(t, "secure_mode", "false")
+	setConfig(t, "auth_key", "api-key")
+	for _, provider := range []string{"memory", "file"} {
+		t.Run(provider, func(t *testing.T) {
+			const base = "/ops%20panel"
+			handler, manager := managementRouter(t, base, provider)
+			metaResponse := managementRequest(handler, http.MethodGet, base+"/management/meta", nil, nil)
+			meta, cookie := getMeta(t, metaResponse), getSessionCookie(t, metaResponse)
+			if meta.Session.Authenticated || meta.Session.IsAdmin {
+				t.Fatal("fresh session should be anonymous")
+			}
+
+			login(t, handler, meta, cookie, "admin", "password")
+			global := base + "/management/global"
+			form := url.Values{"entry_acl_rules": {"192.0.2.1"}}
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				rec := managementRequest(handler, method, global, form, cookie)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("authenticated %s returned %d: %s", method, rec.Code, rec.Body)
+				}
+			}
+
+			out := managementRequest(handler, http.MethodGet, meta.Routes["logout"], nil, cookie)
+			if out.Code != http.StatusFound || out.Header().Get("Location") != base+"/" || getSessionCookie(t, out).MaxAge >= 0 {
+				t.Fatalf("logout returned %d, %v", out.Code, out.Header())
+			}
+			exists, err := manager.GetProvider().SessionExist(t.Context(), cookie.Value)
+			if err != nil || exists {
+				t.Fatalf("old session still exists: %t, %v", exists, err)
+			}
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				rec := managementRequest(handler, method, global, form, cookie)
+				if rec.Code != http.StatusForbidden {
+					t.Errorf("logged-out %s returned %d: %s", method, rec.Code, rec.Body)
+				}
+			}
+			metaResponse = managementRequest(handler, http.MethodGet, base+"/management/meta", nil, cookie)
+			meta, cookie = getMeta(t, metaResponse), getSessionCookie(t, metaResponse)
+			if meta.Session.Authenticated || meta.Session.IsAdmin {
+				t.Fatal("logged-out session metadata contains a role")
+			}
+
+			login(t, handler, meta, cookie, "tenant", "tenant-password")
+			timestamp := strconv.FormatInt(common.TimeNow().Unix(), 10)
+			apiForm := url.Values{"timestamp": {timestamp}, "auth_key": {crypt.Md5("api-key" + timestamp)}}
+			api := managementRequest(handler, http.MethodPost, base+"/global/banlist", apiForm, cookie)
+			if api.Code != http.StatusOK || !strings.Contains(api.Body.String(), `"rows"`) {
+				t.Fatalf("API credential rejected: %d, %s", api.Code, api.Body)
+			}
+			tenant := getMeta(t, managementRequest(handler, http.MethodGet, base+"/management/meta", nil, cookie))
+			if !tenant.Session.Authenticated || tenant.Session.IsAdmin || tenant.Session.Username != "tenant" {
+				t.Fatalf("ordinary session gained an API administrator role: %+v", tenant.Session)
+			}
+			if rec := managementRequest(handler, http.MethodPost, global, form, cookie); rec.Code != http.StatusForbidden {
+				t.Errorf("ordinary user write returned %d", rec.Code)
+			}
+			if provider == "file" {
+				req := httptest.NewRequest(http.MethodGet, meta.Routes["logout"], nil)
+				req.Header.Set("Management-Session", cookie.Value)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				exists, err := manager.GetProvider().SessionExist(t.Context(), cookie.Value)
+				if rec.Code != http.StatusFound || err != nil || exists {
+					t.Errorf("header session logout status=%d, session existence=%t, err=%v", rec.Code, exists, err)
+				}
+			}
+		})
+	}
+}
+
+func login(t *testing.T, handler http.Handler, meta managementMeta, cookie *http.Cookie, username, password string) {
+	t.Helper()
+	block, _ := pem.Decode([]byte(meta.PublicKey))
+	if block == nil {
+		t.Fatal("management meta did not return an RSA public key")
+	}
+	public, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(crypt.LoginPayload{Nonce: meta.LoginNonce, Password: password, Timestamp: time.Now().UnixMilli()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := rsa.EncryptPKCS1v15(rand.Reader, public.(*rsa.PublicKey), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"username": {username}, "password": {base64.StdEncoding.EncodeToString(ciphertext)}}
+	rec := managementRequest(handler, http.MethodPost, meta.Routes["session"], form, cookie)
+	var result struct{ Status int }
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Status != 1 {
+		t.Fatalf("%s login failed: %d, %s", username, rec.Code, rec.Body)
 	}
 }
 

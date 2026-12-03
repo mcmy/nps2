@@ -84,7 +84,9 @@ func (s *ManagementController) Meta() {
 	// These endpoints belong to the legacy administrator surface. Keep them
 	// out of the catalog for regular users so the UI cannot expose controls
 	// they are not allowed to execute.
-	if isAdmin, ok := s.GetSession("isAdmin").(bool); ok && isAdmin {
+	authenticated := s.GetSession("auth") == true
+	isAdmin := authenticated && s.GetSession("isAdmin") == true
+	if isAdmin {
 		actions = append(actions,
 			map[string]interface{}{"resource": "settings_global", "action": "read", "method": "GET", "path": basePath("/management/global")},
 			map[string]interface{}{"resource": "settings_global", "action": "update", "method": "POST", "path": basePath("/management/global")},
@@ -97,8 +99,8 @@ func (s *ManagementController) Meta() {
 	meta := map[string]interface{}{
 		"app": map[string]interface{}{"name": "NPS", "version": server.GetVersion()},
 		"session": map[string]interface{}{
-			"authenticated": s.GetSession("auth") == true,
-			"is_admin":      s.GetSession("isAdmin") == true,
+			"authenticated": authenticated,
+			"is_admin":      isAdmin,
 			"username":      s.GetSession("username"),
 		},
 		"public_key":  publicKey,
@@ -141,7 +143,7 @@ func (s *ManagementController) Meta() {
 // Global returns the small, administrator-editable portion of the legacy
 // global configuration in the shape consumed by the migrated UI.
 func (s *ManagementController) Global() {
-	if s.GetSession("isAdmin") != true {
+	if s.GetSession("auth") != true || s.GetSession("isAdmin") != true {
 		s.CustomAbort(http.StatusForbidden, "administrator access required")
 		return
 	}

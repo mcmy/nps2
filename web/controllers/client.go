@@ -140,7 +140,7 @@ func (s *ClientController) Edit() {
 					return
 				}
 			}
-			isAdmin := s.GetSession("isAdmin").(bool)
+			isAdmin := s.isAdmin
 			if isAdmin && !file.GetDb().VerifyVkey(s.getEscapeString("vkey"), c.Id) {
 				s.AjaxErr("Vkey duplicate, please reset")
 				return
@@ -272,7 +272,7 @@ func clearStatus(id int, name string) (err error) {
 
 func (s *ClientController) Clear() {
 	id := s.GetIntNoErr("id")
-	if s.GetSession("isAdmin").(bool) {
+	if s.isAdmin {
 		mode := s.getEscapeString("mode")
 		if mode != "" {
 			if err := clearStatus(id, mode); err != nil {

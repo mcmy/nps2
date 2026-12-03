@@ -24,6 +24,7 @@ import (
 	"github.com/mcmy/nps2/lib/conn"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/webbase"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server/connection"
 	"github.com/mcmy/nps2/server/proxy"
 	"github.com/mcmy/nps2/server/tool"
@@ -52,7 +53,14 @@ func initWebHandler() (http.Handler, error) {
 		return nil, fmt.Errorf("initialize web sessions: %w", err)
 	}
 	provider := config.WebConfig.Session.SessionProvider
-	manager, err := session.NewManager(provider, sessionConfig)
+	managerProvider := provider
+	if provider == "file" {
+		managerProvider, err = websession.FileProviderName()
+		if err != nil {
+			return nil, fmt.Errorf("initialize web file sessions: %w", err)
+		}
+	}
+	manager, err := session.NewManager(managerProvider, sessionConfig)
 	if err != nil {
 		return nil, fmt.Errorf("initialize web sessions (sessionprovider=%q): %w", provider, err)
 	}
@@ -73,6 +81,9 @@ func initWebHandler() (http.Handler, error) {
 	handlers := beego.BeeApp.Handlers
 	handlers.Init()
 	webHandlerState.handler = handlers
+	if provider == "file" {
+		webHandlerState.handler = websession.ProtectFileRequests(handlers, sessionConfig)
+	}
 	return webHandlerState.handler, nil
 }
 

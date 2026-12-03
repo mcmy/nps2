@@ -16,6 +16,7 @@ import (
 	"github.com/mcmy/nps2/lib/file"
 	"github.com/mcmy/nps2/lib/logs"
 	"github.com/mcmy/nps2/lib/webbase"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server"
 )
 
@@ -413,8 +414,12 @@ func (s *LoginController) Register() {
 }
 
 func (s *LoginController) Out() {
-	s.SetSession("auth", false)
-	s.Redirect(webbase.URL+"/login/index", 302)
+	if err := websession.Destroy(&s.Controller); err != nil {
+		logs.Warn("Unable to end web session: %v", err)
+		s.CustomAbort(http.StatusInternalServerError, "unable to end session")
+		return
+	}
+	s.Redirect(webbase.URL+"/", http.StatusFound)
 }
 
 // GetLoginBanList 获取当前所有封禁记录
