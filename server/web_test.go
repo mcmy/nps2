@@ -2,15 +2,21 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	beego "github.com/beego/beego/v2/server/web"
+	"github.com/beego/beego/v2/server/web/session"
+	"github.com/mcmy/nps2/lib/websession"
 	"github.com/mcmy/nps2/server/connection"
 	"github.com/mcmy/nps2/server/tool"
 )
@@ -29,6 +35,110 @@ func TestWebSessionConfigValidation(t *testing.T) {
 		if _, err := webSessionConfig(beego.BConfig, tc.config); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("webSessionConfig(%q) error = %v, want %q", tc.config, err, tc.want)
 		}
+	}
+}
+
+func TestWebFileSessionUpgrade(t *testing.T) {
+	name, err := websession.FileProviderName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, storage := range []string{"default", "relative", "absolute", "sessionConfig"} {
+		t.Run(storage, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			config := *beego.BConfig
+			settings := &config.WebConfig.Session
+			settings.SessionName = "test-session"
+			settings.SessionAutoSetCookie = true
+			settings.SessionGCMaxLifetime = 3600
+			settings.SessionProviderConfig = ""
+			base, override := "", ""
+			switch storage {
+			case "relative":
+				base = "relative-sessions"
+				settings.SessionProviderConfig = base
+			case "absolute":
+				base = filepath.Join(root, "absolute-sessions")
+				settings.SessionProviderConfig = base
+			case "sessionConfig":
+				base = "override-sessions"
+				settings.SessionProviderConfig = "unused"
+				override = `{"cookieName":"override-session","enableSetCookie":true,"providerConfig":"override-sessions"}`
+			}
+
+			const oldSID = "old-session"
+			oldFile := filepath.Join(base, "o", "l", oldSID)
+			if err := os.MkdirAll(filepath.Dir(oldFile), 0700); err != nil {
+				t.Fatal(err)
+			}
+			oldData, err := session.EncodeGob(map[interface{}]interface{}{"username": "old-user"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(oldFile, oldData, 0600); err != nil {
+				t.Fatal(err)
+			}
+			expired := time.Now().Add(-2 * time.Hour)
+			if err := os.Chtimes(oldFile, expired, expired); err != nil {
+				t.Fatal(err)
+			}
+
+			newManager := func() (*session.Manager, *session.ManagerConfig) {
+				conf, err := webSessionConfig(&config, override)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager, err := session.NewManager(name, conf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return manager, conf
+			}
+			ctx := t.Context()
+			manager, conf := newManager()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.AddCookie(&http.Cookie{Name: conf.CookieName, Value: oldSID})
+			rec := httptest.NewRecorder()
+			store, err := manager.SessionStart(rec, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newSID := store.SessionID(ctx)
+			if newSID == oldSID || store.Get(ctx, "username") != nil {
+				t.Fatal("old cookie did not receive a new anonymous session")
+			}
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 || cookies[0].Name != conf.CookieName {
+				t.Fatalf("missing replacement session cookie: %v", cookies)
+			}
+			if err := store.Set(ctx, "username", "current-user"); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Set(ctx, "auth", true); err != nil {
+				t.Fatal(err)
+			}
+			store.SessionRelease(ctx, rec)
+			newFile := filepath.Join(base, "nps-session-v2", newSID[:1], newSID[1:2], newSID)
+			if _, err := os.Stat(newFile); err != nil {
+				t.Fatal(err)
+			}
+
+			restarted, _ := newManager()
+			restarted.GetProvider().SessionGC(ctx)
+			req = httptest.NewRequest(http.MethodGet, "/", nil)
+			req.AddCookie(cookies[0])
+			resumed, err := restarted.SessionStart(httptest.NewRecorder(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resumed.SessionID(ctx) != newSID || resumed.Get(ctx, "auth") != true || resumed.Get(ctx, "username") != "current-user" {
+				t.Fatal("current session did not survive manager reinitialization")
+			}
+			if got, err := os.ReadFile(oldFile); err != nil || !bytes.Equal(got, oldData) {
+				t.Fatalf("old session file changed after migration and GC: %v", err)
+			}
+		})
 	}
 }
 
