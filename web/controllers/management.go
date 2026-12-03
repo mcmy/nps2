@@ -43,6 +43,8 @@ func (s *ManagementController) Index() {
 // Meta exposes only the existing login protocol state needed by the new UI.
 // Authentication itself is still handled by LoginController.Verify.
 func (s *ManagementController) Meta() {
+	loginWithoutCredentials(&s.Controller)
+
 	nonce := crypt.GetRandomString(16)
 	s.SetSession("login_nonce", nonce)
 	publicKey, _ := crypt.GetRSAPublicKeyPEM()
