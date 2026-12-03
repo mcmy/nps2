@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	beego "github.com/beego/beego/v2/server/web"
@@ -145,15 +148,18 @@ func main() {
 		svcConfig.Option["SysvScript"] = install.SysvScript
 	}
 	prg := &nps{}
-	prg.exit = make(chan struct{})
 	s, err := service.New(prg, svcConfig)
 	if err != nil {
 		logs.Error("service function disabled %v", err)
-		run()
-		// run without service
-		wg := sync.WaitGroup{}
-		wg.Add(1)
-		wg.Wait()
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if err := run(); err != nil {
+			log.Fatal(err)
+		}
+		<-ctx.Done()
+		if err := connection.ClosePortMux(); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 
@@ -218,7 +224,9 @@ func main() {
 			//	return
 		}
 	}
-	_ = s.Run()
+	if err := s.Run(); err != nil {
+		log.Fatal(err)
+	}
 }
 
 func normalizeLegacyLongFlags() {
@@ -252,40 +260,34 @@ func normalizeLegacyLongFlags() {
 	os.Args = out
 }
 
-type nps struct {
-	exit chan struct{}
+type nps struct{}
+
+func (p *nps) Start(s service.Service) (err error) {
+	_, _ = s.Status()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			const size = 64 << 10
+			buf := make([]byte, size)
+			buf = buf[:runtime.Stack(buf, false)]
+			err = fmt.Errorf("nps: panic serving %v: %s", recovered, buf)
+		}
+	}()
+	return run()
 }
 
-func (p *nps) Start(s service.Service) error {
-	_, _ = s.Status()
-	go func() { _ = p.run() }()
-	return nil
-}
 func (p *nps) Stop(s service.Service) error {
 	_, _ = s.Status()
-	close(p.exit)
+	if err := connection.ClosePortMux(); err != nil {
+		return err
+	}
+	logs.Warn("stop...")
 	if service.Interactive() {
 		os.Exit(0)
 	}
 	return nil
 }
 
-func (p *nps) run() error {
-	defer func() {
-		if err := recover(); err != nil {
-			const size = 64 << 10
-			buf := make([]byte, size)
-			buf = buf[:runtime.Stack(buf, false)]
-			logs.Warn("nps: panic serving %v: %s", err, buf)
-		}
-	}()
-	run()
-	<-p.exit
-	logs.Warn("stop...")
-	return nil
-}
-
-func run() {
+func run() error {
 	routers.Init()
 	task := &file.Tunnel{
 		Mode: "webServer",
@@ -321,5 +323,9 @@ func run() {
 	bridge.ServerTlsEnable = beego.AppConfig.DefaultBool("tls_enable", true) && connection.BridgeTlsPort != 0 && bridgeType == "tcp"
 	bridge.ServerWsEnable = beego.AppConfig.DefaultBool("ws_enable", true) && connection.BridgeWsPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
 	bridge.ServerWssEnable = beego.AppConfig.DefaultBool("wss_enable", true) && connection.BridgeWssPort != 0 && connection.BridgePath != "" && bridgeType == "tcp"
+	if err := connection.StartPortMux(bridge.ServerTcpEnable, bridge.ServerTlsEnable, bridge.ServerWsEnable, bridge.ServerWssEnable); err != nil {
+		return err
+	}
 	go server.StartNewServer(task, timeout)
+	return nil
 }

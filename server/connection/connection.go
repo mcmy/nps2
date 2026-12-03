@@ -1,10 +1,11 @@
 package connection
 
 import (
+	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strings"
+	"sync"
 	"time"
 
 	beego "github.com/beego/beego/v2/server/web"
@@ -13,7 +14,12 @@ import (
 	"github.com/mcmy/nps2/lib/pmux"
 )
 
-var pMux *pmux.PortMux
+var sharedListener struct {
+	sync.Mutex
+	mux    *pmux.PortMux
+	port   int
+	closed bool
+}
 var BridgeIp string
 var BridgeHost string
 var BridgeTcpIp string
@@ -80,14 +86,82 @@ func InitConnectionService() {
 	QuicMaxStreams = beego.AppConfig.DefaultInt64("quic_max_incoming_streams", 100000)
 	MuxPingIntervalSec = beego.AppConfig.DefaultInt("mux_ping_interval", 5)
 	mux.PingInterval = time.Duration(MuxPingIntervalSec) * time.Second
+}
 
-	if BridgePort != 0 && (HttpPort == BridgePort || HttpsPort == BridgePort || WebPort == BridgePort || BridgeTlsPort == BridgePort) {
-		if BridgePort <= 0 || BridgePort > 65535 {
-			logs.Error("Invalid bridge port %d", BridgePort)
-			os.Exit(0)
-		}
-		pMux = pmux.NewPortMux(BridgePort, beego.AppConfig.DefaultString("web_host", ""), beego.AppConfig.DefaultString("bridge_host", ""))
+// StartPortMux registers all enabled routes before accepting connections.
+func StartPortMux(tcp, tls, ws, wss bool) error {
+	sharedListener.Lock()
+	defer sharedListener.Unlock()
+	if sharedListener.mux != nil && !sharedListener.closed {
+		return fmt.Errorf("shared listener is already started on port %d", sharedListener.port)
 	}
+
+	port := BridgePort
+	if port == 0 {
+		sharedListener.mux = nil
+		return nil
+	}
+	routes := []struct {
+		enabled bool
+		port    int
+		get     func(*pmux.PortMux) net.Listener
+	}{
+		{tcp, BridgeTcpPort, (*pmux.PortMux).GetClientListener},
+		{tls, BridgeTlsPort, (*pmux.PortMux).GetClientTlsListener},
+		{ws, BridgeWsPort, (*pmux.PortMux).GetClientWsListener},
+		{wss, BridgeWssPort, (*pmux.PortMux).GetClientWssListener},
+		{true, HttpPort, (*pmux.PortMux).GetHttpListener},
+		{true, HttpsPort, (*pmux.PortMux).GetHttpsListener},
+		{true, WebPort, (*pmux.PortMux).GetManagerListener},
+	}
+	active := make([]func(*pmux.PortMux) net.Listener, 0, len(routes))
+	for _, route := range routes {
+		if route.enabled && route.port == port {
+			active = append(active, route.get)
+		}
+	}
+	if len(active) < 2 {
+		sharedListener.mux = nil
+		return nil
+	}
+
+	p, err := pmux.Listen(port, beego.AppConfig.DefaultString("web_host", ""), BridgeHost, func(p *pmux.PortMux) {
+		for _, register := range active {
+			register(p)
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("start shared listener on port %d: %w", port, err)
+	}
+	sharedListener.mux = p
+	sharedListener.port = port
+	sharedListener.closed = false
+	return nil
+}
+
+// ClosePortMux closes the shared socket and releases connections awaiting dispatch.
+func ClosePortMux() error {
+	sharedListener.Lock()
+	defer sharedListener.Unlock()
+	if sharedListener.mux == nil || sharedListener.closed {
+		return nil
+	}
+	// Keep the closed mux for late callers so shutdown cannot reopen the port.
+	sharedListener.closed = true
+	err := sharedListener.mux.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func getPortMux(port int) *pmux.PortMux {
+	sharedListener.Lock()
+	defer sharedListener.Unlock()
+	if port == sharedListener.port {
+		return sharedListener.mux
+	}
+	return nil
 }
 
 func GetBridgeTcpListener() (net.Listener, error) {
@@ -95,7 +169,7 @@ func GetBridgeTcpListener() (net.Listener, error) {
 	if BridgeTcpPort <= 0 || BridgeTcpPort > 65535 {
 		return nil, fmt.Errorf("invalid tcp bridge port %d", BridgeTcpPort)
 	}
-	if pMux != nil && BridgeTcpPort == BridgePort {
+	if pMux := getPortMux(BridgeTcpPort); pMux != nil {
 		return pMux.GetClientListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeTcpIp), Port: BridgeTcpPort})
@@ -106,7 +180,7 @@ func GetBridgeTlsListener() (net.Listener, error) {
 	if BridgeTlsPort <= 0 || BridgeTlsPort > 65535 {
 		return nil, fmt.Errorf("invalid tls bridge port %d", BridgeTlsPort)
 	}
-	if pMux != nil && BridgeTlsPort == BridgePort {
+	if pMux := getPortMux(BridgeTlsPort); pMux != nil {
 		return pMux.GetClientTlsListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeTlsIp), Port: BridgeTlsPort})
@@ -117,7 +191,7 @@ func GetBridgeWsListener() (net.Listener, error) {
 	if BridgeWsPort <= 0 || BridgeWsPort > 65535 {
 		return nil, fmt.Errorf("invalid ws bridge port %d", BridgeWsPort)
 	}
-	if pMux != nil && BridgeWsPort == BridgePort {
+	if pMux := getPortMux(BridgeWsPort); pMux != nil {
 		return pMux.GetClientWsListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeWsIp), Port: BridgeWsPort})
@@ -128,14 +202,14 @@ func GetBridgeWssListener() (net.Listener, error) {
 	if BridgeWssPort <= 0 || BridgeWssPort > 65535 {
 		return nil, fmt.Errorf("invalid wss bridge port %d", BridgeWssPort)
 	}
-	if pMux != nil && BridgeWssPort == BridgePort {
+	if pMux := getPortMux(BridgeWssPort); pMux != nil {
 		return pMux.GetClientWssListener(), nil
 	}
 	return net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(BridgeWssIp), Port: BridgeWssPort})
 }
 
 func GetHttpListener() (net.Listener, error) {
-	if pMux != nil && HttpPort == BridgePort {
+	if pMux := getPortMux(HttpPort); pMux != nil {
 		logs.Info("start http listener, port is %d", BridgePort)
 		return pMux.GetHttpListener(), nil
 	}
@@ -144,7 +218,7 @@ func GetHttpListener() (net.Listener, error) {
 }
 
 func GetHttpsListener() (net.Listener, error) {
-	if pMux != nil && HttpsPort == BridgePort {
+	if pMux := getPortMux(HttpsPort); pMux != nil {
 		logs.Info("start https listener, port is %d", BridgePort)
 		return pMux.GetHttpsListener(), nil
 	}
@@ -153,7 +227,7 @@ func GetHttpsListener() (net.Listener, error) {
 }
 
 func GetWebManagerListener() (net.Listener, error) {
-	if pMux != nil && WebPort == BridgePort {
+	if pMux := getPortMux(WebPort); pMux != nil {
 		logs.Info("Web management start, access port is %d", BridgePort)
 		return pMux.GetManagerListener(), nil
 	}
@@ -163,8 +237,7 @@ func GetWebManagerListener() (net.Listener, error) {
 
 func getTcpListener(ip string, port int) (net.Listener, error) {
 	if port <= 0 || port > 65535 {
-		logs.Error("invalid tcp port %d", port)
-		os.Exit(0)
+		return nil, fmt.Errorf("invalid tcp port %d", port)
 	}
 	if ip == "" {
 		ip = "0.0.0.0"

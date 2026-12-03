@@ -2,58 +2,28 @@ package pmux
 
 import (
 	"net"
-	"time"
+	"sync"
 )
 
 type PortConn struct {
-	Conn     net.Conn
-	rs       []byte
-	readMore bool
+	net.Conn
+	mu     sync.Mutex
+	prefix []byte
 }
 
-func newPortConn(conn net.Conn, rs []byte, readMore bool) *PortConn {
-	return &PortConn{
-		Conn:     conn,
-		rs:       rs,
-		readMore: readMore,
+func newPortConn(conn net.Conn, prefix []byte) *PortConn {
+	return &PortConn{Conn: conn, prefix: prefix}
+}
+
+func (c *PortConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.prefix) != 0 {
+		n := copy(b, c.prefix)
+		c.prefix = c.prefix[n:]
+		c.mu.Unlock()
+		return n, nil
 	}
-}
-func (pConn *PortConn) Read(b []byte) (n int, err error) {
-	if pConn.rs != nil {
-		if len(pConn.rs) > 0 {
-			n := copy(b, pConn.rs)
-			pConn.rs = pConn.rs[n:]
-			return n, nil
-		}
-		pConn.rs = nil
-	}
-	return pConn.Conn.Read(b[n:])
-}
-
-func (pConn *PortConn) Write(b []byte) (n int, err error) {
-	return pConn.Conn.Write(b)
-}
-
-func (pConn *PortConn) Close() error {
-	return pConn.Conn.Close()
-}
-
-func (pConn *PortConn) LocalAddr() net.Addr {
-	return pConn.Conn.LocalAddr()
-}
-
-func (pConn *PortConn) RemoteAddr() net.Addr {
-	return pConn.Conn.RemoteAddr()
-}
-
-func (pConn *PortConn) SetDeadline(t time.Time) error {
-	return pConn.Conn.SetDeadline(t)
-}
-
-func (pConn *PortConn) SetReadDeadline(t time.Time) error {
-	return pConn.Conn.SetReadDeadline(t)
-}
-
-func (pConn *PortConn) SetWriteDeadline(t time.Time) error {
-	return pConn.Conn.SetWriteDeadline(t)
+	c.prefix = nil
+	c.mu.Unlock()
+	return c.Conn.Read(b)
 }

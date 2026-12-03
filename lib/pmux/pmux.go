@@ -1,5 +1,4 @@
-// Package pmux This module is used for port reuse
-// Distinguish client, web manager , HTTP and HTTPS according to the difference of protocol
+// Package pmux shares a TCP listener between bridge transports and HTTP services.
 package pmux
 
 import (
@@ -8,8 +7,9 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
+	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/mcmy/nps2/lib/common"
@@ -27,204 +27,263 @@ const (
 	HTTP_OPTIONS    = 798084
 	HTTP_TRACE      = 848265
 	CLIENT          = 848384
-	ACCEPT_TIME_OUT = 10
+	ACCEPT_TIME_OUT = 10 * time.Second
 )
+
+type listeners struct {
+	clientTCP, clientTLS, clientWS, clientWSS *PortListener
+	http, https, manager                      *PortListener
+}
 
 type PortMux struct {
 	net.Listener
-	port          int
-	isClose       bool
-	managerHost   string
-	clientHost    string
-	clientConn    chan *PortConn
-	clientTlsConn chan *PortConn
-	clientWsConn  chan *PortConn
-	clientWssConn chan *PortConn
-	httpConn      chan *PortConn
-	httpsConn     chan *PortConn
-	managerConn   chan *PortConn
+	port                    int
+	managerHost, clientHost string
+	mu                      sync.Mutex
+	listeners               listeners
+	pending                 map[net.Conn]struct{}
+	acceptDone              chan struct{}
+	closed                  bool
 }
 
 func NewPortMux(port int, managerHost, clientHost string) *PortMux {
-	pMux := &PortMux{
-		managerHost:   managerHost,
-		clientHost:    clientHost,
-		port:          port,
-		clientConn:    nil,
-		clientTlsConn: nil,
-		httpConn:      nil,
-		httpsConn:     nil,
-		managerConn:   nil,
+	p, err := Listen(port, managerHost, clientHost, nil)
+	if err != nil {
+		logs.Error("start shared listener: %v", err)
 	}
-	_ = pMux.Start()
-	return pMux
+	return p
 }
 
-func (pMux *PortMux) Start() error {
-	// Port multiplexing is based on TCP only
-	tcpAddr, err := net.ResolveTCPAddr("tcp", "0.0.0.0:"+strconv.Itoa(pMux.port))
+// Listen sets up the routes before accepting connections on the shared port.
+func Listen(port int, managerHost, clientHost string, configure func(*PortMux)) (*PortMux, error) {
+	p := &PortMux{port: port, managerHost: managerHost, clientHost: clientHost}
+	if configure != nil {
+		configure(p)
+	}
+	if err := p.Start(); err != nil {
+		_ = p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *PortMux) Start() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return net.ErrClosed
+	}
+	if p.Listener != nil {
+		return errors.New("shared listener already started")
+	}
+	sock, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(p.port)))
 	if err != nil {
 		return err
 	}
-	pMux.Listener, err = net.ListenTCP("tcp", tcpAddr)
-	if err != nil {
-		logs.Error("%v", err)
-		os.Exit(0)
+	p.Listener = sock
+	p.pending = make(map[net.Conn]struct{})
+	p.acceptDone = make(chan struct{})
+	go p.serve(sock, p.acceptDone)
+	return nil
+}
+
+func (p *PortMux) Addr() net.Addr {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Listener == nil {
+		return nil
 	}
-	go func() {
-		for {
-			conn, err := pMux.Accept()
-			if err != nil {
-				logs.Warn("%v", err)
-				// close and stop processing when listener is no longer available.
-				_ = pMux.Close()
-				return
+	return p.Listener.Addr()
+}
+
+func (p *PortMux) serve(listener net.Listener, done chan<- struct{}) {
+	defer close(done)
+	for {
+		c, err := listener.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				logs.Warn("accept shared listener: %v", err)
 			}
-			go pMux.process(conn)
+			_ = p.close()
+			return
+		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		p.pending[c] = struct{}{}
+		p.mu.Unlock()
+		go p.process(c)
+	}
+}
+
+// claim transfers ownership from the mux to the sublistener's caller.
+func (p *PortMux) claim(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.pending[c]; ok {
+		delete(p.pending, c)
+		return true
+	}
+	return false
+}
+
+func (p *PortMux) discard(c net.Conn) {
+	if p.claim(c) {
+		_ = c.Close()
+	}
+}
+
+func (p *PortMux) process(c net.Conn) {
+	if c == nil {
+		return
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			p.discard(c)
 		}
 	}()
-	return nil
-}
-
-func (pMux *PortMux) process(conn net.Conn) {
-	if conn == nil {
+	if err := c.SetReadDeadline(time.Now().Add(ACCEPT_TIME_OUT)); err != nil {
 		return
 	}
-	// Recognition according to different signs
-	// read 3 byte
-	buf := make([]byte, 3)
-	if n, err := io.ReadFull(conn, buf); err != nil || n != 3 {
+	prefix := make([]byte, 3)
+	if _, err := io.ReadFull(c, prefix); err != nil {
 		return
 	}
-	var ch chan *PortConn
-	var rs []byte
-	var buffer bytes.Buffer
-	var readMore = false
-	switch common.BytesToNum(buf) {
-	case HTTP_CONNECT, HTTP_DELETE, HTTP_GET, HTTP_HEAD, HTTP_OPTIONS, HTTP_POST, HTTP_PUT, HTTP_TRACE: //http and manager
-		i := 0
-		if pMux.httpConn != nil {
-			i++
-		}
-		if pMux.managerConn != nil {
-			i++
-		}
-		if pMux.clientWsConn != nil {
-			i++
-		}
-		if i > 1 {
-			buffer.Reset()
-			r := bufio.NewReader(conn)
-			buffer.Write(buf)
-			for {
-				b, _, err := r.ReadLine()
-				if err != nil {
-					logs.Warn("read line error %v", err)
-					_ = conn.Close()
-					break
-				}
-				buffer.Write(b)
-				buffer.WriteString("\r\n")
-				if host, ok := parseHostHeader(b); ok {
-					// Determine whether it is the same as the manager domain name
-					if common.GetIpByAddr(host) == pMux.managerHost && pMux.managerConn != nil {
-						ch = pMux.managerConn
-					} else if common.GetIpByAddr(host) == pMux.clientHost && pMux.clientWsConn != nil {
-						ch = pMux.clientWsConn
-					} else if pMux.httpConn != nil {
-						ch = pMux.httpConn
-					}
-					b, _ := r.Peek(r.Buffered())
-					buffer.Write(b)
-					rs = buffer.Bytes()
-					break
-				}
-			}
-		} else if pMux.httpConn != nil {
-			ch = pMux.httpConn
-			readMore = true
-			//logs.Debug("Only use httpConn")
-		} else if pMux.managerConn != nil {
-			ch = pMux.managerConn
-			readMore = true
-			//logs.Debug("Only use managerConn")
-		} else if pMux.clientWsConn != nil {
-			ch = pMux.clientWsConn
-			readMore = true
-			//logs.Debug("Only use clientWsConn")
-		} else {
-			return
-		}
-	case CLIENT: // client connection
-		if pMux.clientConn == nil {
-			return
-		}
-		ch = pMux.clientConn
-	default: // https or clientTls or clientWss
-		if pMux.httpsConn != nil && pMux.clientTlsConn != nil {
-			helloInfo, rawData, err := crypt.ReadClientHello(conn, buf)
-			if err == nil && helloInfo != nil && (helloInfo.ServerName == "" || helloInfo.ServerName == pMux.clientHost) {
-				ch = pMux.clientTlsConn
-				//logs.Debug("Use clientTlsConn")
-			} else {
-				ch = pMux.httpsConn
-				//logs.Debug("Use httpsConn")
-			}
-			rs = rawData
-		} else if pMux.httpsConn != nil {
-			ch = pMux.httpsConn
-			//logs.Debug("Only use httpsConn")
-		} else if pMux.clientTlsConn != nil {
-			ch = pMux.clientTlsConn
-			//logs.Debug("Only use clientTlsConn")
-		} else if pMux.clientWssConn != nil {
-			ch = pMux.clientWssConn
-			//logs.Debug("Only use clientWssConn")
-		} else {
-			return
-		}
-		readMore = true
+	p.mu.Lock()
+	routes := p.listeners
+	p.mu.Unlock()
+	var target *PortListener
+	switch common.BytesToNum(prefix) {
+	case HTTP_CONNECT, HTTP_DELETE, HTTP_GET, HTTP_HEAD, HTTP_OPTIONS, HTTP_POST, HTTP_PUT, HTTP_TRACE:
+		target, prefix = p.routeHTTP(c, prefix, routes)
+	case CLIENT:
+		target = routes.clientTCP
+	default:
+		target, prefix = p.routeTLS(c, prefix, routes)
 	}
-	if len(rs) == 0 {
-		rs = buf
+	if target == nil {
+		return
+	}
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		return
 	}
 	timer := time.NewTimer(ACCEPT_TIME_OUT)
+	defer timer.Stop()
 	select {
 	case <-timer.C:
-	case ch <- newPortConn(conn, rs, readMore):
+	case <-target.done:
+	case target.connCh <- newPortConn(c, prefix):
+		// The listener's Accept call claims or discards the connection.
+		handedOff = true
 	}
 }
 
-func (pMux *PortMux) Close() error {
-	if pMux.isClose {
-		return errors.New("the port pmux has closed")
+func (p *PortMux) routeHTTP(c net.Conn, prefix []byte, routes listeners) (*PortListener, []byte) {
+	var single *PortListener
+	count := 0
+	for _, l := range []*PortListener{routes.http, routes.manager, routes.clientWS} {
+		if l != nil {
+			single = l
+			count++
+		}
 	}
-	pMux.isClose = true
-	if pMux.clientConn != nil {
-		close(pMux.clientConn)
+	if count <= 1 {
+		return single, prefix
 	}
-	if pMux.clientTlsConn != nil {
-		close(pMux.clientTlsConn)
+
+	r := bufio.NewReader(c)
+	var request bytes.Buffer
+	request.Write(prefix)
+	lineStart := 0
+	for {
+		fragment, err := r.ReadSlice('\n')
+		request.Write(fragment)
+		if request.Len() > http.DefaultMaxHeaderBytes {
+			return nil, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return nil, nil
+		}
+		line := request.Bytes()[lineStart:]
+		lineStart = request.Len()
+		host, found := parseHostHeader(line)
+		if !found && !bytes.Equal(line, []byte("\r\n")) && !bytes.Equal(line, []byte("\n")) {
+			continue
+		}
+		target := routes.http
+		if found {
+			host = common.GetIpByAddr(host)
+			if host == p.managerHost && routes.manager != nil {
+				target = routes.manager
+			} else if host == p.clientHost && routes.clientWS != nil {
+				target = routes.clientWS
+			}
+		}
+		buffered, _ := r.Peek(r.Buffered())
+		request.Write(buffered)
+		return target, request.Bytes()
 	}
-	if pMux.clientWsConn != nil {
-		close(pMux.clientWsConn)
+}
+
+func (p *PortMux) routeTLS(c net.Conn, prefix []byte, routes listeners) (*PortListener, []byte) {
+	switch {
+	case routes.https != nil && routes.clientTLS != nil:
+		hello, raw, err := crypt.ReadClientHello(c, prefix)
+		if err == nil && hello != nil && (hello.ServerName == "" || hello.ServerName == p.clientHost) {
+			return routes.clientTLS, raw
+		}
+		return routes.https, raw
+	case routes.https != nil:
+		return routes.https, prefix
+	case routes.clientTLS != nil:
+		return routes.clientTLS, prefix
+	default:
+		return routes.clientWSS, prefix
 	}
-	if pMux.clientWssConn != nil {
-		close(pMux.clientWssConn)
+}
+
+func (p *PortMux) Close() error {
+	err := p.close()
+	p.mu.Lock()
+	done := p.acceptDone
+	p.mu.Unlock()
+	if done != nil {
+		<-done
 	}
-	if pMux.httpsConn != nil {
-		close(pMux.httpsConn)
+	return err
+}
+
+func (p *PortMux) close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return net.ErrClosed
 	}
-	if pMux.httpConn != nil {
-		close(pMux.httpConn)
+	p.closed = true
+	routes, pending, sock := p.listeners, p.pending, p.Listener
+	p.pending = nil
+	p.mu.Unlock()
+
+	var err error
+	if sock != nil {
+		err = sock.Close()
 	}
-	if pMux.managerConn != nil {
-		close(pMux.managerConn)
+	for _, l := range []*PortListener{routes.clientTCP, routes.clientTLS, routes.clientWS, routes.clientWSS, routes.http, routes.https, routes.manager} {
+		if l != nil {
+			_ = l.Close()
+		}
 	}
-	if pMux.Listener != nil {
-		return pMux.Listener.Close()
+	for c := range pending {
+		_ = c.Close()
 	}
-	return nil
+	return err
 }
 
 func parseHostHeader(line []byte) (string, bool) {
@@ -235,37 +294,45 @@ func parseHostHeader(line []byte) (string, bool) {
 	return string(bytes.TrimSpace(line[len(header):])), true
 }
 
-func (pMux *PortMux) GetClientListener() net.Listener {
-	pMux.clientConn = make(chan *PortConn)
-	return NewPortListener(pMux.clientConn, pMux.Addr())
+func (p *PortMux) listener(slot **PortListener) net.Listener {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if *slot != nil && !(*slot).isClosed() {
+		return *slot
+	}
+	l := NewPortListener(make(chan *PortConn), nil)
+	l.mux = p
+	if p.closed {
+		_ = l.Close()
+	}
+	*slot = l
+	return l
 }
 
-func (pMux *PortMux) GetClientTlsListener() net.Listener {
-	pMux.clientTlsConn = make(chan *PortConn)
-	return NewPortListener(pMux.clientTlsConn, pMux.Addr())
+func (p *PortMux) GetClientListener() net.Listener {
+	return p.listener(&p.listeners.clientTCP)
 }
 
-func (pMux *PortMux) GetClientWsListener() net.Listener {
-	pMux.clientWsConn = make(chan *PortConn)
-	return NewPortListener(pMux.clientWsConn, pMux.Addr())
+func (p *PortMux) GetClientTlsListener() net.Listener {
+	return p.listener(&p.listeners.clientTLS)
 }
 
-func (pMux *PortMux) GetClientWssListener() net.Listener {
-	pMux.clientWssConn = make(chan *PortConn)
-	return NewPortListener(pMux.clientWssConn, pMux.Addr())
+func (p *PortMux) GetClientWsListener() net.Listener {
+	return p.listener(&p.listeners.clientWS)
 }
 
-func (pMux *PortMux) GetHttpListener() net.Listener {
-	pMux.httpConn = make(chan *PortConn)
-	return NewPortListener(pMux.httpConn, pMux.Addr())
+func (p *PortMux) GetClientWssListener() net.Listener {
+	return p.listener(&p.listeners.clientWSS)
 }
 
-func (pMux *PortMux) GetHttpsListener() net.Listener {
-	pMux.httpsConn = make(chan *PortConn)
-	return NewPortListener(pMux.httpsConn, pMux.Addr())
+func (p *PortMux) GetHttpListener() net.Listener {
+	return p.listener(&p.listeners.http)
 }
 
-func (pMux *PortMux) GetManagerListener() net.Listener {
-	pMux.managerConn = make(chan *PortConn)
-	return NewPortListener(pMux.managerConn, pMux.Addr())
+func (p *PortMux) GetHttpsListener() net.Listener {
+	return p.listener(&p.listeners.https)
+}
+
+func (p *PortMux) GetManagerListener() net.Listener {
+	return p.listener(&p.listeners.manager)
 }
