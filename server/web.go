@@ -116,6 +116,7 @@ type WebServer struct {
 	mu        sync.Mutex
 	endpoints []webEndpoint
 	virtual   *conn.VirtualListener
+	stopAdmin context.CancelFunc
 	serving   bool
 	closed    bool
 	closeOnce sync.Once
@@ -152,6 +153,7 @@ func (s *WebServer) Prepare() (err error) {
 	}
 
 	var endpoints []webEndpoint
+	var adminServer *http.Server
 	defer func() {
 		if err != nil {
 			for _, endpoint := range endpoints {
@@ -170,6 +172,19 @@ func (s *WebServer) Prepare() (err error) {
 			handler:  &http.Server{Handler: handler, TLSConfig: tlsConfig},
 		})
 	}
+	cfg := beego.BConfig.Listen
+	if cfg.EnableAdmin {
+		addr := cfg.AdminAddr
+		if cfg.AdminPort != 0 {
+			addr = net.JoinHostPort(addr, strconv.Itoa(cfg.AdminPort))
+		}
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("admin listener %s: %w", addr, err)
+		}
+		adminServer = &http.Server{Handler: monitorHandler()}
+		endpoints = append(endpoints, webEndpoint{name: "admin", listener: listener, handler: adminServer})
+	}
 	virtual := conn.NewVirtualListener(&net.TCPAddr{IP: net.ParseIP(connection.WebIp), Port: connection.WebPort})
 	endpoints = append(endpoints, webEndpoint{
 		name:     "virtual web",
@@ -180,6 +195,11 @@ func (s *WebServer) Prepare() (err error) {
 		return errors.New("virtual web listener already active")
 	}
 	s.virtual = virtual
+	if adminServer != nil {
+		adminContext, cancel := context.WithCancel(context.Background())
+		adminServer.BaseContext = func(net.Listener) context.Context { return adminContext }
+		s.stopAdmin = cancel
+	}
 	s.endpoints = endpoints
 	return nil
 }
@@ -214,6 +234,9 @@ func (s *WebServer) Serve() error {
 	}
 	errCh := make(chan outcome, len(endpoints))
 	for _, endpoint := range endpoints {
+		if endpoint.name == "admin" {
+			logs.Info("monitoring listener started on %s", endpoint.listener.Addr())
+		}
 		go func() {
 			var err error
 			if endpoint.handler.TLSConfig != nil {
@@ -246,6 +269,9 @@ func (s *WebServer) Close() error {
 		endpoints := s.endpoints
 		if s.virtual != nil {
 			tool.UnregisterWebServerListener(s.virtual)
+		}
+		if s.stopAdmin != nil {
+			s.stopAdmin()
 		}
 		s.mu.Unlock()
 

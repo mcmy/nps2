@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -77,15 +78,74 @@ func TestStartNPSReportsBadWebCertificateWithoutRegistration(t *testing.T) {
 	}
 }
 
-func TestWebServerVirtualClose(t *testing.T) {
+func TestStartNPSRollsBackOnAdminBindFailure(t *testing.T) {
+	blocked := listenWebTestPort(t)
+	available := listenWebTestPort(t)
+	webPort := available.Addr().(*net.TCPAddr).Port
+	if err := available.Close(); err != nil {
+		t.Fatal(err)
+	}
+	configureWebTestPorts(t, webPort)
+	beego.BConfig.Listen.EnableAdmin = true
+	beego.BConfig.Listen.AdminAddr = "127.0.0.1"
+	beego.BConfig.Listen.AdminPort = blocked.Addr().(*net.TCPAddr).Port
+	oldBridge := Bridge
+	t.Cleanup(func() { Bridge = oldBridge })
+
+	if web, err := StartNPS(30); web != nil || err == nil || !strings.Contains(err.Error(), "admin listener") {
+		t.Fatalf("StartNPS() = %v, %v, want admin listener error", web, err)
+	}
+	if virtual, err := tool.GetWebServerConn("127.0.0.1:1234"); err == nil {
+		_ = virtual.Close()
+		t.Fatal("StartNPS() published a virtual listener after the admin bind failure")
+	}
+	rebound, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: webPort})
+	if err != nil {
+		t.Fatalf("StartNPS() left its Web listener bound: %v", err)
+	}
+	_ = rebound.Close()
+}
+
+func TestWebServerKeepsAdminDisabled(t *testing.T) {
 	configureWebTestPorts(t, 0)
 	s := NewWebServer(nil)
 	if err := s.Prepare(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	if len(s.endpoints) != 1 || s.endpoints[0].name != "virtual web" {
+		t.Fatalf("prepared endpoints = %v, want only the virtual Web listener", s.endpoints)
+	}
+}
+
+func TestWebServerVirtualAndMonitorClose(t *testing.T) {
+	configureWebTestPorts(t, 0)
+	beego.BConfig.Listen.EnableAdmin = true
+	beego.BConfig.Listen.AdminAddr = "127.0.0.1:0"
+	beego.BConfig.Listen.AdminPort = 0
+	s := NewWebServer(nil)
+	if err := s.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if len(s.endpoints) != 2 || s.endpoints[0].name != "admin" {
+		t.Fatalf("prepared endpoints = %v, want admin and virtual Web listeners", s.endpoints)
+	}
+	admin := s.endpoints[0]
+	adminAddr := admin.listener.Addr().String()
+	adminContext := admin.handler.BaseContext(admin.listener)
 	done := make(chan error, 1)
 	go func() { done <- s.Serve() }()
+
+	client := http.Client{Timeout: 2 * time.Second}
+	res, err := client.Get("http://" + adminAddr + "/healthcheck?json=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected healthcheck response: %s %s", res.Status, res.Header.Get("Content-Type"))
+	}
 
 	virtual, err := tool.GetWebServerConn("127.0.0.1:1234")
 	if err != nil {
@@ -96,7 +156,7 @@ func TestWebServerVirtualClose(t *testing.T) {
 	if _, err := virtual.Write([]byte("GET /virtual-web-test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
-	res, err := http.ReadResponse(bufio.NewReader(virtual), nil)
+	res, err = http.ReadResponse(bufio.NewReader(virtual), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +172,14 @@ func TestWebServerVirtualClose(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Serve() still running after Close")
 	}
+	if !errors.Is(adminContext.Err(), context.Canceled) {
+		t.Fatalf("admin context error after Close = %v, want context.Canceled", adminContext.Err())
+	}
+	rebound, err := net.Listen("tcp", adminAddr)
+	if err != nil {
+		t.Fatalf("Close() left the admin listener bound: %v", err)
+	}
+	_ = rebound.Close()
 	if _, err := tool.GetWebServerConn("127.0.0.1:1234"); err == nil {
 		t.Fatal("virtual listener still available after Close")
 	}
@@ -133,8 +201,11 @@ func listenWebTestPort(t *testing.T) *net.TCPListener {
 func configureWebTestPorts(t *testing.T, webPort int) {
 	t.Helper()
 	webIP, oldWebPort := connection.WebIp, connection.WebPort
+	listen := beego.BConfig.Listen
 	t.Cleanup(func() {
 		connection.WebIp, connection.WebPort = webIP, oldWebPort
+		beego.BConfig.Listen = listen
 	})
 	connection.WebIp, connection.WebPort = "127.0.0.1", webPort
+	beego.BConfig.Listen.EnableAdmin = false
 }
