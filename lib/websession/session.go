@@ -6,6 +6,8 @@ import (
 	"hash/maphash"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -23,14 +25,23 @@ var fileProviderName = sync.OnceValues(func() (string, error) {
 	return name, nil
 })
 
-// FileProviderName registers a variant of Beego's file provider that only writes
-// to existing files. This keeps an in-flight request from recreating a session
-// after logout, including when it has just issued a new session ID.
+// FileProviderName registers a variant of Beego's file provider that uses a
+// versioned subdirectory and only writes to existing files on release.
 func FileProviderName() (string, error) {
 	return fileProviderName()
 }
 
 type fileProvider struct{ session.Provider }
+
+func (p fileProvider) SessionInit(ctx context.Context, maxLifetime int64, savePath string) error {
+	// Older releases stored sessions directly under savePath. Keep reads and
+	// garbage collection in a separate directory so those sessions stay invalid.
+	currentPath := filepath.Join(savePath, "nps-session-v2")
+	if err := os.MkdirAll(currentPath, 0o700); err != nil {
+		return err
+	}
+	return p.Provider.SessionInit(ctx, maxLifetime, currentPath)
+}
 
 func (p fileProvider) SessionRead(ctx context.Context, sid string) (session.Store, error) {
 	store, err := p.Provider.SessionRead(ctx, sid)
@@ -51,6 +62,7 @@ func (p fileProvider) SessionRegenerate(ctx context.Context, oldSID, newSID stri
 type existingFileStore struct{ session.Store }
 
 func (s existingFileStore) SessionRelease(ctx context.Context, w http.ResponseWriter) {
+	// An in-flight request must not recreate a file removed by logout.
 	s.SessionReleaseIfPresent(ctx, w)
 }
 
